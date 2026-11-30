@@ -131,8 +131,12 @@ def main():
         # Build-time GoogleTest discovery can itself write executor counters.
         notes.with_suffix(".gcda").unlink(missing_ok=True)
         baseline = collect(notes, build / "exec-baseline.json", baseline=True)
+        # FileIO fixtures share a temporary filename in the test working directory.
         subprocess.run(
-            ["ctest", "--test-dir", str(build), "--output-on-failure", "--no-tests=error", "-j", "4"],
+            [
+                "ctest", "--test-dir", str(build), "--output-on-failure",
+                "--no-tests=error", "--parallel", "1",
+            ],
             check=True,
         )
         measured_path = build / "exec-gcov.json"
