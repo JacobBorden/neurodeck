@@ -87,3 +87,34 @@ check still apply. Post-fork exception handling needs a defined cleanup,
 reaping and diagnostic contract before treating these edges as acceptance
 cases. The coverage build uses Lua 5.4. Full Lua-disabled build support
 remains unqualified.
+
+## Parent diagnostic failure after fork
+
+This Linux characterization exercises the production executor with a finite
+`/bin/true` child. A linker wrapper returns `EIO` on the parent's first
+two-descriptor poll. Run it in a standalone process from the task worktree.
+
+```sh
+mkdir -p work/postfork-diagnostic
+g++ -std=c++20 -O2 -DNDEBUG -pedantic-errors -Wall -Wextra -Werror -Ishell \
+  characterization/mixed-pipe-acceptance-v1/postfork_diagnostic.cpp \
+  shell/commands/exec_command.cpp shell/command.cpp -Wl,--wrap=poll \
+  -o work/postfork-diagnostic/probe
+LC_ALL=C timeout --kill-after=2s 10s work/postfork-diagnostic/probe
+```
+
+The control requires the complete poll-error diagnostic, both parent read
+descriptors closed, and `waitpid(-1, ..., WNOHANG)` reporting `ECHILD`. The
+second case enables `std::cerr` exceptions and throws from a C++ stream buffer
+as the diagnostic prefix is written. It requires the original exception to
+reach the caller and reproduces the current defect: both read descriptors are
+still open and the child is still waitable. The probe closes the descriptors
+and reaps the finite child after observation. Its exit zero confirms that
+both observed behaviors match the characterization.
+
+A future repair should close both owned readers during unwind, preserve the
+original poll failure even when the diagnostic sink throws, and account for
+the exact child without an unbounded wait. The test above leaves the
+termination and error-reporting policy for that repair. It does not cover
+capture allocation failures, child-side setup, arbitrary child lifetimes,
+or full Lua-disabled builds.
