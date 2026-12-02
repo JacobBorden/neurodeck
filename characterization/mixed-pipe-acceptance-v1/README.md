@@ -112,9 +112,7 @@ still open and the child is still waitable. The probe closes the descriptors
 and reaps the finite child after observation. Its exit zero confirms that
 both observed behaviors match the characterization.
 
-A future repair should close both owned readers during unwind, preserve the
-original poll failure even when the diagnostic sink throws, and account for
-the exact child without an unbounded wait. The test above leaves the
-termination and error-reporting policy for that repair. It does not cover
-capture allocation failures, child-side setup, arbitrary child lifetimes,
-or full Lua-disabled builds.
+The [proposed parent poll-error contract](postfork-poll-contract.md)
+defines descriptor closure, error preservation and bounded child handoff for
+this failure path. The probe does not cover capture allocation failures,
+child-side setup, arbitrary child lifetimes or full Lua-disabled builds.
