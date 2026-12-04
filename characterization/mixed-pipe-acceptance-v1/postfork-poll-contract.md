@@ -169,3 +169,68 @@ and an executable shebang-free fixture:
 The probe requires Linux procfs and open standard descriptors. It does not
 link Lua. Review the startup acknowledgement, compatibility matrix and
 shutdown behavior before integrating a worker into the shell.
+
+### Terminal consumption and full-pool refusal
+
+Use a fixed-capacity table and a single foreground launch dispatcher for the
+first candidate. Size the table at session startup. Fixtures use two slots.
+A foreground invocation performs at most one scan of the table, with one
+strong lock-free compare/exchange per free slot it observes. If it acquires
+nothing, return a distinct launch refusal with the proposed diagnostic
+`exec: child tracking capacity exhausted; retry later`. This message is an
+ordinary launch error delivered by the shell boundary, subject to the
+existing sink-failure policy. The reservation decision itself does no I/O.
+It returns before taking a queue lock, sleeping, retrying the scan, calling
+waitpid, setting up capture resources or spawning. A slot released just after it was inspected
+may make the next explicit request succeed. Refused commands are never
+queued or replayed automatically. A reservation for which spawn creates no
+child returns to free on foreground cleanup.
+
+The worker is the sole consumer of deferred terminal outcomes, including
+while the input loop is blocked. A foreground exact reap or unexpected
+ECHILD in the unwind path publishes a terminal outcome with the exact PID
+and status or ownership error. Pending handoff instead gives the worker
+the right to wait on that PID. The worker accounts for an exact reap or
+unexpected ECHILD once, then releases the slot without another wait.
+Ordinary foreground completion continues through its existing synchronous
+status path and releases its own slot after reporting ownership outcomes.
+Zero, EINTR and unresolved wait errors leave a handed-off slot pending.
+A later command cannot take ownership of the old record.
+
+The worker consumes a deferred outcome by incrementing its session counter
+and storing the most recent exact PID and wait status or ownership error
+for that outcome class in preallocated, worker-owned storage. Counters
+saturate with an explicit overflow flag. The bounded summary deliberately
+coalesces older per-child details. It is available after joining the worker,
+and consumption requires neither a healthy diagnostic sink nor another
+foreground request. Fixtures may observe each consumption through an
+in-memory trace. The original invocation's saved poll error and exception
+remain owned by its error boundary, so freeing the slot does not discard
+that primary failure.
+
+Each deferred record is charged before a release transition to free. A
+foreground reservation acquires the free state before replacing record
+fields. The worker never reads or waits on that record after publishing
+free until a subsequent handoff is acquired. This documents the allowed
+ownership transfer without relying on PID uniqueness across launches.
+On ordinary shutdown, stop admissions and settle the foreground owner
+before the worker's final pass. Consume terminal outcomes in that pass.
+Account for a still-pending PID in its slot for the shutdown summary.
+Those slots remain unavailable through table destruction after join.
+The shutdown consumer reads the joined worker's summary and exact
+pending-at-exit records without invoking the failed invocation sink.
+
+| Fixture | Required observation |
+| --- | --- |
+| Two live handed-off children and a third launch | Hold both children on independent gates and observe the worker scan both. Under a supervisor timeout, the third launch returns the capacity refusal while both gates remain closed. No resource setup, spawn, foreground wait, queueing or signal occurs for that request. |
+| Idle release and reuse | Open only the first gate, then keep shell input blocked until the worker consumes that child's exact PID and status. Observe one reclaimable slot, no second wait on the retired PID, and the other slot still pending. Admit one replacement child. With both remaining gates closed, the next launch is refused and the refused command has never run. |
+| Interruption and ownership error | A zero, EINTR or unresolved wait error frees nothing. A genuinely non-waitable registered child produces one ownership-error record, increments only that counter and frees exactly one slot. Exercise an immediate terminal result from the foreground unwind and verify the worker consumes it without waiting again. |
+| Shutdown with mixed records | Stop admission while one record is terminal and the other child is still gated. The final pass consumes the terminal record once, preserves the exact pending PID for the shutdown summary and joins without depending on child exit. The supervisor handles fixture cleanup. |
+
+The candidate tests should fail if the dispatcher waits for a free slot,
+replays a refusal, releases a slot before accounting, or makes terminal
+consumption depend on a new command. These are future shell acceptance
+fixtures. The standalone Linux probe above exercises related reaping and
+launch behavior without a fixed pool. It does not link Lua. The candidate
+pool, startup acknowledgement, shell shutdown/cancellation and full
+Lua-disabled platform acceptance still require integrated evidence.
