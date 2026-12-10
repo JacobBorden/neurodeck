@@ -227,10 +227,20 @@ pending-at-exit records without invoking the failed invocation sink.
 | Interruption and ownership error | A zero, EINTR or unresolved wait error frees nothing. A genuinely non-waitable registered child produces one ownership-error record, increments only that counter and frees exactly one slot. Exercise an immediate terminal result from the foreground unwind and verify the worker consumes it without waiting again. |
 | Shutdown with mixed records | Stop admission while one record is terminal and the other child is still gated. The final pass consumes the terminal record once, preserves the exact pending PID for the shutdown summary and joins without depending on child exit. The supervisor handles fixture cleanup. |
 
-The candidate tests should fail if the dispatcher waits for a free slot,
-replays a refusal, releases a slot before accounting, or makes terminal
-consumption depend on a new command. These are future shell acceptance
-fixtures. The standalone Linux probe above exercises related reaping and
-launch behavior without a fixed pool. It does not link Lua. The candidate
-pool, startup acknowledgement, shell shutdown/cancellation and full
-Lua-disabled platform acceptance still require integrated evidence.
+The same standalone Linux probe models the first two fixtures with
+`--pool-fixture` and two independently gated direct children. Build it with
+the command above, then run:
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --pool-fixture
+
+Both refusals return before pipe setup or spawn. The worker charges the
+first child's exact PID and exit status while the foreground issues no
+further launch, then publishes the slot as free. The probe checks the
+other slot stays pending, that exactly one replacement is admitted, and
+that all three admitted children are reaped and charged once. A fixed
+in-memory trace provides the accounting oracle.
+
+This probe uses the exact-reap success path and does not link Lua. The
+interruption and ownership-error fixtures, the shutdown receipt, the
+shell's error boundary and startup acknowledgement, and full Lua-disabled
+build and platform qualification still require evidence.
