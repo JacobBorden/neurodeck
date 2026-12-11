@@ -240,7 +240,18 @@ other slot stays pending, that exactly one replacement is admitted, and
 that all three admitted children are reaped and charged once. A fixed
 in-memory trace provides the accounting oracle.
 
-This probe uses the exact-reap success path and does not link Lua. The
-interruption and ownership-error fixtures, the shutdown receipt, the
-shell's error boundary and startup acknowledgement, and full Lua-disabled
-build and platform qualification still require evidence.
+The same binary exercises interrupted waits and ownership loss:
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --wait-errors-fixture
+
+The worker observes a real zero from a gated child. The wait adapter then
+injects EINTR and EIO on successive exact-PID scans. Each result leaves the
+slot pending with no accounting. Between scans the fixture deliberately
+collects that child on the foreground to reproduce a real kernel ECHILD.
+The worker records the exact PID and error once and frees the slot. A
+second slot receives a real foreground exit status and is charged without
+a worker wait. An extra scan checks that neither record is consumed twice.
+
+The probe uses a fixed trace and links no Lua. It leaves the production
+summary, shutdown receipt, shell error boundary and startup
+acknowledgement, full Lua-disabled build and platform qualification open.

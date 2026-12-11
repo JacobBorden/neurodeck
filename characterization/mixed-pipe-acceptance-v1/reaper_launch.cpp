@@ -18,6 +18,7 @@ constexpr char self[] = "/proc/self/exe";
 constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
 constexpr char pool[] = "--pool-fixture";
+constexpr char wait_errors[] = "--wait-errors-fixture";
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -49,14 +50,18 @@ std::string capture(int fd) {
     }
 }
 
-int collect(pid_t pid) {
+int collect_status(pid_t pid) {
     int status = 0;
     pid_t result;
     do {
         result = waitpid(pid, &status, 0);
     } while (result == -1 && errno == EINTR);
     require(result == pid && WIFEXITED(status), "collect exact child exit");
-    return WEXITSTATUS(status);
+    return status;
+}
+
+int collect(pid_t pid) {
+    return WEXITSTATUS(collect_status(pid));
 }
 
 void check_launch(char* target, int stream, int expected_status, const std::string& expected_output) {
@@ -71,22 +76,24 @@ void check_launch(char* target, int stream, int expected_status, const std::stri
     require(observed == expected_output, "later launch output");
 }
 
-enum class SlotState { free, reserved, pending };
-
-// A fixture for the deferred exact-reap path. Only the foreground publishes
-// PIDs, and only the worker reads pending records and charges their outcomes.
-struct Slot {
-    std::atomic<SlotState> state{SlotState::free};
-    pid_t pid = -1;
-    std::atomic<bool> observed_live{false};
-};
-
-static_assert(std::atomic<SlotState>::is_always_lock_free);
+enum class SlotState { free, reserved, pending, terminal };
 
 struct TerminalRecord {
     pid_t pid = -1;
     int status = 0;
+    int error = 0;
 };
+
+// The worker reads record fields only after acquiring a handoff. The
+// dispatcher can replace them only after acquiring a free slot.
+struct Slot {
+    std::atomic<SlotState> state{SlotState::free};
+    pid_t pid = -1;
+    int terminal_status = 0;
+    std::atomic<bool> observed_live{false};
+};
+
+static_assert(std::atomic<SlotState>::is_always_lock_free);
 
 struct PoolFixture {
     std::array<Slot, 2> slots;
@@ -126,24 +133,36 @@ struct PoolFixture {
         return slot;
     }
 
+    void charge(Slot& slot, TerminalRecord record) {
+        const auto index = consumed.load(std::memory_order_relaxed);
+        require(index < records.size(), "fixture trace capacity");
+        records[index] = record;
+        consumed.store(index + 1, std::memory_order_release);
+        slot.state.store(SlotState::free, std::memory_order_release);
+    }
+
+    template <class Wait>
+    void scan(Wait wait_exact) {
+        for (auto& slot : slots) {
+            const auto state = slot.state.load(std::memory_order_acquire);
+            if (state == SlotState::terminal) {
+                charge(slot, {slot.pid, slot.terminal_status, 0});
+                continue;
+            }
+            if (state != SlotState::pending) continue;
+
+            int status = 0;
+            const pid_t result = wait_exact(slot.pid, &status, WNOHANG);
+            const int error = result == -1 ? errno : 0;
+            if (result == 0) slot.observed_live.store(true, std::memory_order_release);
+            if (result == slot.pid) charge(slot, {slot.pid, status, 0});
+            if (error == ECHILD) charge(slot, {slot.pid, 0, ECHILD});
+        }
+    }
+
     void reap() {
         while (!stop.load(std::memory_order_acquire)) {
-            for (auto& slot : slots) {
-                if (slot.state.load(std::memory_order_acquire) != SlotState::pending) continue;
-                int status = 0;
-                const pid_t result = waitpid(slot.pid, &status, WNOHANG);
-                if (result == 0) {
-                    slot.observed_live.store(true, std::memory_order_release);
-                    continue;
-                }
-                if (result == -1 && errno == EINTR) continue;
-                require(result == slot.pid, "pool worker must reap the exact pending PID once");
-                const auto index = consumed.load(std::memory_order_relaxed);
-                require(index < records.size(), "fixture trace capacity");
-                records[index] = {result, status};
-                consumed.store(index + 1, std::memory_order_release);
-                slot.state.store(SlotState::free, std::memory_order_release);
-            }
+            scan(waitpid);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
@@ -164,7 +183,7 @@ void release_gate(int fd) {
 }
 
 void check_record(const TerminalRecord& record, pid_t pid) {
-    require(record.pid == pid && WIFEXITED(record.status) && WEXITSTATUS(record.status) == 19,
+    require(record.pid == pid && record.error == 0 && WIFEXITED(record.status) && WEXITSTATUS(record.status) == 19,
             "terminal trace must contain the exact child and exit status");
 }
 
@@ -227,9 +246,81 @@ void check_pool() {
             "each admitted child must be charged once without replaying a refusal");
     std::cout << "Two capacity refusals, idle terminal accounting, and one slot reuse matched\n";
 }
+void check_wait_errors() {
+    PoolFixture fixture;
+    int pending_gate = -1;
+    auto* pending = fixture.launch_gated(pending_gate);
+    // Collect this second child before exposing its record to the worker.
+    auto* terminal = fixture.reserve();
+    require(pending && terminal, "reserve pending and terminal slots");
+    int gate[2];
+    require(pipe2(gate, O_CLOEXEC) == 0, "foreground child gate");
+    char* args[] = {const_cast<char*>(self), const_cast<char*>(gated), nullptr};
+    terminal->pid = spawn_with_stream(args, gate[0], STDIN_FILENO);
+    require(close(gate[0]) == 0, "close foreground read gate");
+    release_gate(gate[1]);
+    terminal->terminal_status = collect_status(terminal->pid);
+    const pid_t pending_pid = pending->pid;
+    const pid_t terminal_pid = terminal->pid;
+    std::atomic<bool> transient_scans_done{false};
+    std::atomic<bool> handoffs_ready{false};
+    std::thread worker([&] {
+        int calls = 0;
+        auto wait_exact = [&](pid_t pid, int* status, int options) -> pid_t {
+            require(pid == pending_pid && options == WNOHANG,
+                    "worker may wait only on the exact pending PID");
+            ++calls;
+            if (calls == 2 || calls == 3) {
+                errno = calls == 2 ? EINTR : EIO;
+                return -1;
+            }
+            const pid_t result = waitpid(pid, status, options);
+            if (calls == 1) require(result == 0, "gated child must still be live");
+            else require(calls == 4 && result == -1 && errno == ECHILD,
+                         "worker must observe one real ECHILD");
+            return result;
+        };
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            fixture.scan(wait_exact);
+            require(calls == attempt && pending->state.load() == SlotState::pending &&
+                        fixture.consumed.load() == 0,
+                    "zero, EINTR and EIO must each leave the pending slot untouched");
+        }
+        transient_scans_done.store(true, std::memory_order_release);
+        await_observation([&] { return handoffs_ready.load(std::memory_order_acquire); },
+                          "foreground handoffs must complete");
+
+        fixture.scan(wait_exact);
+        require(calls == 4 && fixture.consumed.load() == 2 &&
+                    pending->state.load() == SlotState::free &&
+                    terminal->state.load() == SlotState::free,
+                "ownership error and foreground terminal result must each free one slot");
+        const auto& ownership = fixture.records[0];
+        require(ownership.pid == pending_pid && ownership.error == ECHILD && ownership.status == 0,
+                "record the exact PID and ownership error without an exit status");
+        check_record(fixture.records[1], terminal_pid);
+        fixture.scan(wait_exact);
+        require(calls == 4 && fixture.consumed.load() == 2, "retired records must not replay");
+    });
+
+    await_observation([&] { return transient_scans_done.load(std::memory_order_acquire); },
+                      "worker must exercise transient waits");
+    // A deliberate second owner consumes the child while the worker is
+    // between scans. This negative fixture supplies a real kernel ECHILD.
+    release_gate(pending_gate);
+    require(collect(pending_pid) == 19, "fixture must consume the pending child's real exit");
+    terminal->state.store(SlotState::terminal, std::memory_order_release);
+    handoffs_ready.store(true, std::memory_order_release);
+    worker.join();
+    std::cout << "Transient waits, exact-PID ECHILD, and foreground terminal consumption matched\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], wait_errors) == 0) {
+        check_wait_errors();
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && std::strcmp(argv[1], pool) == 0) {
         check_pool();
         return EXIT_SUCCESS;
