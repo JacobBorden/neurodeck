@@ -252,6 +252,20 @@ The worker records the exact PID and error once and frees the slot. A
 second slot receives a real foreground exit status and is charged without
 a worker wait. An extra scan checks that neither record is consumed twice.
 
-The probe uses a fixed trace and links no Lua. It leaves the production
-summary, shutdown receipt, shell error boundary and startup
-acknowledgement, full Lua-disabled build and platform qualification open.
+The standalone mixed-record shutdown fixture uses independently gated children
+and a stop request that gates the worker's final scan.
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --shutdown-fixture
+
+The worker first observes the live child and skips the foreground-owned
+record. The dispatcher stops admission, collects the second child's real
+status and publishes it before requesting the final pass. The pass makes
+one nonblocking exact-PID wait for the still-gated child, accounts for the
+foreground result without waiting on it again, and records the exact pending
+PID. The dispatcher joins the worker while the first child is still gated
+and checks that admission stays closed despite a free slot. Only after
+checking the receipt does the fixture release and collect the pending child.
+
+The probe uses a fixed trace and links no Lua. Actual shell process exit
+and Linux reparenting, the production summary and error boundary, startup
+acknowledgement, full Lua-disabled build and platform qualification remain open.

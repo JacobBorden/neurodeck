@@ -19,6 +19,7 @@ constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
 constexpr char pool[] = "--pool-fixture";
 constexpr char wait_errors[] = "--wait-errors-fixture";
+constexpr char shutdown[] = "--shutdown-fixture";
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -76,7 +77,7 @@ void check_launch(char* target, int stream, int expected_status, const std::stri
     require(observed == expected_output, "later launch output");
 }
 
-enum class SlotState { free, reserved, pending, terminal };
+enum class SlotState { free, reserved, pending, terminal, pending_at_exit };
 
 struct TerminalRecord {
     pid_t pid = -1;
@@ -102,8 +103,10 @@ struct PoolFixture {
     std::atomic<bool> stop{false};
     int setups = 0;
     int spawns = 0;
+    bool accepting = true;
 
     Slot* reserve() {
+        if (!accepting) return nullptr;
         for (auto& slot : slots) {
             if (slot.state.load(std::memory_order_relaxed) != SlotState::free) continue;
             auto expected = SlotState::free;
@@ -157,6 +160,18 @@ struct PoolFixture {
             if (result == 0) slot.observed_live.store(true, std::memory_order_release);
             if (result == slot.pid) charge(slot, {slot.pid, status, 0});
             if (error == ECHILD) charge(slot, {slot.pid, 0, ECHILD});
+        }
+    }
+
+    template <class Wait>
+    void finish(Wait wait_exact) {
+        scan(wait_exact);
+        for (auto& slot : slots) {
+            const auto state = slot.state.load(std::memory_order_acquire);
+            require(state != SlotState::reserved, "foreground must settle before the final scan");
+            if (state == SlotState::pending) {
+                slot.state.store(SlotState::pending_at_exit, std::memory_order_release);
+            }
         }
     }
 
@@ -314,9 +329,69 @@ void check_wait_errors() {
     worker.join();
     std::cout << "Transient waits, exact-PID ECHILD, and foreground terminal consumption matched\n";
 }
+
+void check_shutdown() {
+    PoolFixture fixture;
+    int live_gate = -1;
+    auto* live = fixture.launch_gated(live_gate);
+    auto* terminal = fixture.reserve();
+    require(live && terminal, "reserve live and foreground slots");
+
+    int gate[2];
+    require(pipe2(gate, O_CLOEXEC) == 0, "shutdown terminal child gate");
+    char* args[] = {const_cast<char*>(self), const_cast<char*>(gated), nullptr};
+    terminal->pid = spawn_with_stream(args, gate[0], STDIN_FILENO);
+    require(close(gate[0]) == 0, "close shutdown terminal read gate");
+    const pid_t live_pid = live->pid;
+    const pid_t terminal_pid = terminal->pid;
+
+    int waits = 0;
+    std::thread worker([&] {
+        auto wait_live = [&](pid_t pid, int* status, int options) -> pid_t {
+            require(pid == live_pid && options == WNOHANG,
+                    "shutdown worker may wait only on the exact live PID without blocking");
+            require(++waits <= 2, "one live child wait per worker scan");
+            const pid_t result = waitpid(pid, status, options);
+            require(result == 0, "live child must stay gated across both scans");
+            return result;
+        };
+        fixture.scan(wait_live);
+        // The stop request gates the final scan independently of either child.
+        await_observation([&] { return fixture.stop.load(std::memory_order_acquire); },
+                          "dispatcher must request the final scan");
+        fixture.finish(wait_live);
+    });
+
+    await_observation([&] { return live->observed_live.load(std::memory_order_acquire); },
+                      "worker must observe the first child live");
+    fixture.accepting = false;
+    release_gate(gate[1]);
+    terminal->terminal_status = collect_status(terminal_pid);
+    terminal->state.store(SlotState::terminal, std::memory_order_release);
+    fixture.stop.store(true, std::memory_order_release);
+    worker.join();
+
+    require(waits == 2 && fixture.consumed.load() == 1 &&
+                terminal->state.load() == SlotState::free,
+            "final scan must wait once and consume the terminal result once");
+    check_record(fixture.records[0], terminal_pid);
+    require(live->state.load() == SlotState::pending_at_exit && live->pid == live_pid,
+            "shutdown receipt must retain the exact pending PID");
+    check_refusal(fixture, 1);
+
+    // Fixture cleanup after the worker is joined and the receipt checked.
+    require(waitpid(live_pid, nullptr, WNOHANG) == 0, "pending child must still be live after join");
+    release_gate(live_gate);
+    require(collect(live_pid) == 19, "fixture must collect the still-owned child");
+    std::cout << "Final scan consumed one terminal result and retained the gated PID across join\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], shutdown) == 0) {
+        check_shutdown();
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && std::strcmp(argv[1], wait_errors) == 0) {
         check_wait_errors();
         return EXIT_SUCCESS;
