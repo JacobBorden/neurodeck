@@ -65,6 +65,8 @@ target_compile_definitions(runTests PRIVATE
 include(GoogleTest)
 gtest_discover_tests(runTests PROPERTIES TIMEOUT 10)
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
 # Keep syscall fault injection in a separate executable; the shell and other
 # test binaries continue to call libc directly.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -73,10 +75,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set_target_properties(neurodeck_exec_launch_tests PROPERTIES
         LINK_FLAGS "-Wl,--wrap=pipe,--wrap=fork,--wrap=waitpid,--wrap=poll,--wrap=read")
     gtest_discover_tests(neurodeck_exec_launch_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
+    target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl)
+    set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid")
+    add_test(NAME ShellExitReparenting COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_shell_exit.py $<TARGET_FILE:neurodeck_shell_exit_probe>)
+    set_tests_properties(ShellExitReparenting PROPERTIES TIMEOUT 25 ENVIRONMENT "LC_ALL=C")
 endif()
 
 # Test the actual shell loop rather than the dispatch simulation in unit tests.
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME ShellSession COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_shell_session.py $<TARGET_FILE:neurodeck_shell>)
 set_tests_properties(ShellSession PROPERTIES TIMEOUT 40)

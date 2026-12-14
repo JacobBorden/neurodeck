@@ -269,3 +269,36 @@ checking the receipt does the fixture release and collect the pending child.
 The probe uses a fixed trace and links no Lua. Actual shell process exit
 and Linux reparenting, the production summary and error boundary, startup
 acknowledgement, full Lua-disabled build and platform qualification remain open.
+
+### Linux shell exit with an unresolved foreground wait
+
+`ShellExitReparenting` characterizes a gap in the current shell. From a
+Linux build with tests enabled, run
+
+    cmake --build build --target neurodeck_shell_exit_probe
+    ctest --test-dir build -R '^ShellExitReparenting$' --output-on-failure
+
+The test links the shell entry point and command library with a test-only
+waitpid wrapper. The installed shell never links this wrapper. A separate
+Python supervisor sets itself as a Linux child subreaper for this test.
+Each child records its PID and original parent independently of the wrapper.
+
+For both explicit exit and pipe EOF, the first child exits with status 7.
+The shell collects it and reports the status once. A second child closes its
+capture streams and blocks on a private gate. After a real nonblocking wait
+returns zero for that PID, the wrapper injects EIO into the foreground wait.
+The shell reports the wait failure, processes exit or EOF and returns zero
+while the gate is closed. A command queued after explicit exit must leave
+no marker.
+
+Only the fixture trace identifies the unresolved PID. **The shell supplies
+no pending-at-exit receipt.** After shell exit the supervisor verifies that
+the exact child is still live and waitable, releases the gate, checks the
+child's new parent and collects status 19 once. A second wait must fail with
+ECHILD. Supervisor cleanup does not count as shell reaping.
+
+This establishes a baseline for replacing the missing receipt with a check
+against the future shell-owned summary. The test uses piped input, with
+Lua linked when enabled. PTY operation, a full Lua-disabled build, worker
+integration, cancellation and other platforms remain open. Shell commands
+and plugins remain trusted execution.
