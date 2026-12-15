@@ -1,17 +1,32 @@
 // Linked only into the shutdown characterization copy of the shell.
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <sys/wait.h>
 
 extern "C" pid_t __real_waitpid(pid_t, int*, int);
 
 extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
     // The single foreground dispatcher first runs a finite command. Keep
-    // its real wait (including retries), then fail one wait on a live child.
+    // its real wait, then inject failures for one live and one exited child.
     static bool collected = false;
     static bool injected = false;
-    if (pid <= 0 || options != 0 || injected) {
+    static bool deferred = false;
+    if (options != 0 || pid <= 0 || deferred) {
+        std::fprintf(stderr, "fixture %s %ld\n", options == WNOHANG ? "scan" : "unexpected",
+                     static_cast<long>(pid));
         return __real_waitpid(pid, status, options);
+    }
+    if (injected) {
+        // Make the third child waitable before returning control to the shell.
+        siginfo_t info{};
+        if (waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT) != 0) return -1;
+        // Model another owner collecting the child before the final scan.
+        if (std::getenv("FIXTURE_STEAL_WAIT") && __real_waitpid(pid, nullptr, 0) != pid) return -1;
+        deferred = true;
+        std::fprintf(stderr, "fixture deferred %ld\n", static_cast<long>(pid));
+        errno = EIO;
+        return -1;
     }
     if (!collected) {
         const pid_t result = __real_waitpid(pid, status, options);

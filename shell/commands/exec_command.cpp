@@ -1,4 +1,5 @@
-#include "exec_command.hpp" // Corrected include to be local
+#include "../exec_session.hpp"
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -50,7 +51,7 @@ std::string ExecCommand::description() const {
     return "Executes a system command and captures its output. Usage: exec <command> [args...]";
 }
 
-void ExecCommand::run(const std::vector<std::string>& args) {
+static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
     if (args.empty()) {
         std::cerr << "Usage: exec <command> [args...]" << std::endl;
         return;
@@ -117,7 +118,8 @@ void ExecCommand::run(const std::vector<std::string>& args) {
 
 
     } else {
-        // Parent process
+        // Record the exact PID before any capture or reporting can throw.
+        owned = pid;
 
         // Close unused write ends of pipes in parent
         close(stdout_pipe[1]);
@@ -168,6 +170,9 @@ void ExecCommand::run(const std::vector<std::string>& args) {
             waited = waitpid(pid, &status, 0);
         } while (waited == -1 && errno == EINTR);
         const int wait_error = waited == -1 ? errno : 0;
+        // Terminal ownership is settled before calling either output sink.
+        // In particular, never retry a stale PID after an unexpected ECHILD.
+        if (waited == pid || wait_error == ECHILD) owned = 0;
 
         if (!captured_stdout.empty()) {
             std::cout << "Stdout:\n" << captured_stdout << std::endl;
@@ -192,6 +197,60 @@ void ExecCommand::run(const std::vector<std::string>& args) {
             std::cerr << "Command killed by signal " << WTERMSIG(status) << std::endl;
         }
     }
+}
+
+void ExecCommand::run(const std::vector<std::string>& args) {
+    // Preserve the standalone command API for callers without a shell session.
+    pid_t local = 0;
+    run_exec(args, local);
+}
+
+void SessionExecCommand::run(const std::vector<std::string>& args) {
+    if (session_.closed_) {
+        std::cerr << "exec: session closed" << std::endl;
+        return;
+    }
+    // Only one foreground invocation can run at a time. Selecting the free
+    // record reserves it until run_exec returns, including launch failures.
+    auto& children = session_.children_;
+    auto slot = std::find(children.begin(), children.end(), 0);
+    if (slot == children.end()) {
+        std::cerr << "exec: child tracking capacity exhausted; retry later" << std::endl;
+        return;
+    }
+    run_exec(args, *slot);
+}
+
+ExecSession::Receipts ExecSession::collect() noexcept {
+    return closed_ ? Receipts{} : scan();
+}
+
+ExecSession::Receipts ExecSession::shutdown() noexcept {
+    if (closed_) return {};
+    closed_ = true;
+    return scan();
+}
+
+ExecSession::Receipts ExecSession::scan() noexcept {
+    // Account for every result before reporting any of them. No retries on
+    // this pass, even on EINTR. Pending does not imply the child is alive.
+    Receipts receipts{};
+    for (std::size_t i = 0; i < children_.size(); ++i) {
+        auto& pid = children_[i];
+        if (pid == 0) continue;
+        int status = 0;
+        const pid_t result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            receipts[i] = {pid, Outcome::reaped, status};
+        } else if (result == -1 && errno == ECHILD) {
+            receipts[i] = {pid, Outcome::lost, 0};
+        } else {
+            if (closed_) receipts[i] = {pid, Outcome::pending, 0};
+            continue;
+        }
+        pid = 0;
+    }
+    return receipts;
 }
 
 } // namespace Neurodeck

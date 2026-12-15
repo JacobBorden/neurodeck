@@ -1,4 +1,5 @@
 #include "commands/exec_command.hpp"
+#include "exec_session.hpp"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -177,6 +178,13 @@ extern "C" pid_t __wrap_waitpid(pid_t child, int* status, int options) {
         return -1;
     }
 
+    if (failure->error == EIO && options == 0) {
+        // Make the finite fixture waitable without consuming the result.
+        siginfo_t info{};
+        if (waitid(P_PID, static_cast<id_t>(child), &info, WEXITED | WNOWAIT) != 0) return -1;
+        errno = EIO;
+        return -1;
+    }
     const pid_t result = __real_waitpid(child, status, options);
     if (result == child && child > 0) {
         failure->reaped = result;
@@ -373,4 +381,113 @@ TEST(ExecReadTest, PreservesPreviouslyCapturedBytesAfterTerminalReadError) {
     expectReadFailure(ReadFault::ErrorInsteadOfEof,
                       std::string("Error reading from child stderr: ") + std::strerror(EIO) +
                           "\nStderr:\nerr\n");
+}
+
+namespace {
+
+struct ReportFailure {};
+
+class BrokenDiagnostic : public std::streambuf {
+public:
+    BrokenDiagnostic() : original_(std::cerr.rdbuf(this)), mask_(std::cerr.exceptions()) {
+        std::cerr.exceptions(std::ios::badbit);
+    }
+    BrokenDiagnostic(const BrokenDiagnostic&) = delete;
+    BrokenDiagnostic& operator=(const BrokenDiagnostic&) = delete;
+    ~BrokenDiagnostic() override {
+        std::cerr.exceptions(std::ios::goodbit);
+        std::cerr.rdbuf(original_);
+        std::cerr.exceptions(mask_);
+    }
+
+protected:
+    std::streamsize xsputn(const char*, std::streamsize) override { throw ReportFailure{}; }
+
+private:
+    std::streambuf* original_;
+    std::ios::iostate mask_;
+};
+
+void failReport(Neurodeck::SessionExecCommand& command, WaitFailure& wait) {
+    InjectWaitFailure inject(wait);
+    BrokenDiagnostic sink;
+    EXPECT_THROW(command.run({"exec", "/bin/sh", "-c", "exit 7"}), ReportFailure);
+}
+
+using Outcome = Neurodeck::ExecSession::Outcome;
+
+} // namespace
+
+TEST(ExecSessionTest, ThrowAfterReapOrOwnershipLossNeverRetriesRetiredPid) {
+    Neurodeck::ExecSession session;
+    Neurodeck::SessionExecCommand command(session);
+    for (const int error : {0, ECHILD}) {
+        WaitFailure wait{error};
+        failReport(command, wait);
+        ASSERT_GT(wait.child, 0);
+        EXPECT_EQ(wait.reaped, wait.child);
+        InjectWaitFailure observe(wait);
+        for (const auto& result : session.collect()) EXPECT_EQ(result.outcome, Outcome::none);
+        EXPECT_EQ(wait.calls, 1);
+    }
+}
+
+TEST(ExecSessionTest, UnresolvedWaitSurvivesThrowAndPreventsReuseUntilCollected) {
+    Neurodeck::ExecSession session;
+    Neurodeck::SessionExecCommand command(session);
+    WaitFailure first{EIO}, second{EIO};
+    failReport(command, first);
+    failReport(command, second);
+    ASSERT_GT(first.child, 0);
+    ASSERT_GT(second.child, 0);
+    ASSERT_NE(first.child, second.child);
+
+    LaunchFailure launch{0, false};
+    {
+        CaptureStream errors(std::cerr);
+        InjectLaunchFailure observe(launch);
+        command.run({"exec", "/bin/true"});
+        EXPECT_EQ(errors.str(), "exec: child tracking capacity exhausted; retry later\n");
+    }
+    EXPECT_EQ(launch.pipe_calls, 0);
+    EXPECT_EQ(launch.fork_calls, 0);
+
+    // A different waiter consumes the second child. The first scan is
+    // interrupted on the first PID and must only retire the second one.
+    ASSERT_EQ(__real_waitpid(second.child, nullptr, 0), second.child);
+    WaitFailure interrupt{EINTR};
+    {
+        InjectWaitFailure inject(interrupt);
+        const auto results = session.collect();
+        EXPECT_EQ(results[0].outcome, Outcome::none);
+        EXPECT_EQ(results[1].outcome, Outcome::lost);
+        EXPECT_EQ(results[1].pid, second.child);
+        EXPECT_EQ(interrupt.calls, 2);
+    }
+    WaitFailure replacement{0};
+    {
+        InjectWaitFailure observe(replacement);
+        command.run({"exec", "/bin/true"});
+    }
+    ASSERT_GT(replacement.child, 0);
+    EXPECT_EQ(replacement.reaped, replacement.child);
+
+    WaitFailure final_wait{0};
+    InjectWaitFailure observe(final_wait);
+    const auto results = session.shutdown();
+    EXPECT_EQ(results[0].pid, first.child);
+    EXPECT_EQ(results[0].outcome, Outcome::reaped);
+    ASSERT_TRUE(WIFEXITED(results[0].status));
+    EXPECT_EQ(WEXITSTATUS(results[0].status), 7);
+    EXPECT_EQ(results[1].outcome, Outcome::none);
+    for (const auto& result : session.shutdown()) EXPECT_EQ(result.outcome, Outcome::none);
+    for (const auto& result : session.collect()) EXPECT_EQ(result.outcome, Outcome::none);
+    EXPECT_EQ(final_wait.calls, 1);
+    EXPECT_EQ(final_wait.reaped, first.child);
+    CaptureStream errors(std::cerr);
+    InjectLaunchFailure watch(launch);
+    command.run({"exec", "/bin/true"});
+    EXPECT_EQ(errors.str(), "exec: session closed\n");
+    EXPECT_EQ(launch.pipe_calls, 0);
+    EXPECT_EQ(launch.fork_calls, 0);
 }

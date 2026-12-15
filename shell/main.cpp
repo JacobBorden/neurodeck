@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <memory> // For std::unique_ptr, if not already via other headers
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <cstdio>
 #include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include "command.hpp"
+#include "exec_session.hpp"
 #include "tokenize.hpp"
 #include "command_registry.hpp" // Include the new CommandRegistry header
 
@@ -22,6 +25,33 @@ bool is_executable(const std::string& path) {
            (sb.st_mode & S_IXUSR || sb.st_mode & S_IXGRP || sb.st_mode & S_IXOTH);
 }
 
+// Keep the shutdown summary independent of the command's C++ stream state.
+static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
+    using Outcome = Neurodeck::ExecSession::Outcome;
+    for (const auto& receipt : receipts) {
+        const auto pid = static_cast<long>(receipt.pid);
+        switch (receipt.outcome) {
+        case Outcome::none:
+            break;
+        case Outcome::pending:
+            std::fprintf(stderr, "exec: child %ld pending at exit\n", pid);
+            break;
+        case Outcome::lost:
+            std::fprintf(stderr, "exec: child %ld no longer waitable\n", pid);
+            break;
+        case Outcome::reaped:
+            if (WIFEXITED(receipt.status)) {
+                std::fprintf(stderr, "exec: child %ld exited with status %d\n",
+                             pid, WEXITSTATUS(receipt.status));
+            } else if (WIFSIGNALED(receipt.status)) {
+                std::fprintf(stderr, "exec: child %ld killed by signal %d\n",
+                             pid, WTERMSIG(receipt.status));
+            }
+            break;
+        }
+    }
+}
+
 /**
  * @brief Main entry point for the Neurodeck shell application.
  * 
@@ -33,11 +63,12 @@ bool is_executable(const std::string& path) {
 int main(){
     // Instantiate the CommandRegistry, which will hold all available commands,
     // managing their lifecycle and providing access for execution.
-    Neurodeck::CommandRegistry registry; 
+    Neurodeck::ExecSession session;
+    Neurodeck::CommandRegistry registry;
 
     // Load all standard, built-in commands into the registry.
     // This makes commands like 'ls', 'help', 'exit', etc., available at startup.
-    Neurodeck::populate_default_commands(registry); 
+    Neurodeck::populate_session_commands(registry, session);
 
     std::cout << "Welcome to Neurodeck shell! Type 'help' for a list of commands.\n";
     std::string input;
@@ -53,6 +84,7 @@ int main(){
         }
 
         const std::string& command_or_path = tokens[0];
+        if (command_or_path != "exit") report_children(session.collect());
 
         if (std::filesystem::exists(command_or_path)) {
             if (command_or_path.length() > 4 && command_or_path.substr(command_or_path.length() - 4) == ".lua") {
@@ -91,6 +123,8 @@ int main(){
             std::cout << "Unknown command: " << tokens[0] << ". Type 'help' for a list of commands.\n";
         }
     }
+
+    report_children(session.shutdown());
 
     // Check if the loop exited due to EOF or an error other than explicit 'exit' command
     if (std::cin.eof()) {

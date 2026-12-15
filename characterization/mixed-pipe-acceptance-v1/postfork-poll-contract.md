@@ -39,8 +39,8 @@ child. Its finite child is cleaned up by the probe itself.
   wait-any call, or authority to signal the user command is assumed. Closing
   the readers may still cause the child to observe a broken pipe.
 
-The current void command API and shell dispatch provide no such error recovery
-or child owner. Implementation needs an explicit in-process error boundary and
+The original void command API and shell dispatch provided no such error recovery
+or child owner. The session checkpoint below covers ordinary shutdown only. Implementation needs an explicit in-process error boundary and
 reaping owner with a reviewed lifetime. Establish how the owner survives the
 command and how shutdown accounts for pending children before integration.
 A permanently live child cannot be synchronously reaped within a deadline
@@ -266,39 +266,56 @@ PID. The dispatcher joins the worker while the first child is still gated
 and checks that admission stays closed despite a free slot. Only after
 checking the receipt does the fixture release and collect the pending child.
 
-The probe uses a fixed trace and links no Lua. Actual shell process exit
-and Linux reparenting, the production summary and error boundary, startup
-acknowledgement, full Lua-disabled build and platform qualification remain open.
+The probe uses a fixed trace and links no Lua. The separate Linux shell
+test below exercises process exit and reparenting without adding a worker.
 
-### Linux shell exit with an unresolved foreground wait
+### Linux shell shutdown after an unresolved foreground wait
 
-`ShellExitReparenting` characterizes a gap in the current shell. From a
-Linux build with tests enabled, run
+At `d6d3d14`, the wait wrapper alone identified the pending child. The
+shell now keeps two fixed PID slots for the lifetime of its single dispatch
+loop. The session outlives the command registry. The standalone
+`ExecCommand` and existing registry setup retain their original API and
+do not supply a session to embedding callers.
 
-    cmake --build build --target neurodeck_shell_exit_probe
-    ctest --test-dir build -R '^ShellExitReparenting$' --output-on-failure
+The session command selects a free slot before pipe setup. A failed launch
+leaves it free. The parent stores the PID before capture. An exact foreground
+reap or ECHILD clears the slot before output, even if reporting throws.
+Other wait failures keep the PID. The shell makes one nonblocking exact-PID
+pass on subsequent nonempty input other than exit. If both records remain
+occupied, the next launch is refused before setup. No child is signaled.
 
-The test links the shell entry point and command library with a test-only
-waitpid wrapper. The installed shell never links this wrapper. A separate
-Python supervisor sets itself as a Linux child subreaper for this test.
-Each child records its PID and original parent independently of the wrapper.
+Explicit exit and EOF close admission before a final pass. The pass returns
+one in-memory receipt per remaining PID before the shell writes any of them
+to stderr. Successful waits carry the raw status. ECHILD denotes lost
+ownership. Zero, EINTR and other unresolved results leave the slot occupied
+with a pending receipt. Pending does not guarantee the child is alive.
+Repeated shutdown returns no records and performs no waits.
 
-For both explicit exit and pipe EOF, the first child exits with status 7.
-The shell collects it and reports the status once. A second child closes its
-capture streams and blocks on a private gate. After a real nonblocking wait
-returns zero for that PID, the wrapper injects EIO into the foreground wait.
-The shell reports the wait failure, processes exit or EOF and returns zero
-while the gate is closed. A command queued after explicit exit must leave
-no marker.
+From a Linux build with tests enabled, run
 
-Only the fixture trace identifies the unresolved PID. **The shell supplies
-no pending-at-exit receipt.** After shell exit the supervisor verifies that
-the exact child is still live and waitable, releases the gate, checks the
-child's new parent and collects status 19 once. A second wait must fail with
-ECHILD. Supervisor cleanup does not count as shell reaping.
+    cmake --build build --target neurodeck_shell_exit_probe neurodeck_exec_launch_tests
+    ctest --test-dir build -R 'ShellExitReparenting|ExecSessionTest' --output-on-failure
 
-This establishes a baseline for replacing the missing receipt with a check
-against the future shell-owned summary. The test uses piped input, with
-Lua linked when enabled. PTY operation, a full Lua-disabled build, worker
-integration, cancellation and other platforms remain open. Shell commands
+The shell probe links the real entry point and command library with a
+test-only waitpid wrapper. For both exit and pipe EOF, a first child exits
+with status 7 and is collected once. A second closes the capture streams
+and waits on a private gate. The wrapper confirms a zero nonblocking wait
+before injecting EIO. A third child becomes waitable before another EIO.
+The final scan must identify the second PID as pending and account for the
+third PID exactly once. Separate cases cover status 23, SIGTERM and ECHILD
+after another waiter consumes the child. No queued command runs after exit.
+
+Each child records its own PID and original parent. A Python subreaper
+verifies the pending PID is live and adopted after shell exit, opens the
+gate and collects status 19 once. This cleanup belongs to the supervisor.
+The installed shell never links the wrapper. The command tests also inject
+throwing diagnostics, exercise refusal and reuse, and verify that repeated
+shutdown never revisits a retired PID.
+
+This synchronous checkpoint cannot collect children while input is idle.
+It does not install the proposed worker or change fork and exec. The
+command tests catch sink exceptions outside the production loop. Recovery
+from capture and output exceptions in the shell itself, reliable delivery
+when stderr fails, startup acknowledgement, PTY behavior, cancellation,
+a full Lua-disabled build and other platforms remain open. Shell commands
 and plugins remain trusted execution.

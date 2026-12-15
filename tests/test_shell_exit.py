@@ -3,6 +3,7 @@ import ctypes
 import errno
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,10 @@ import unittest
 def child(mode, gate):
     # Report identity independently of both the wait wrapper and shell output.
     Path(mode).write_text(f'{os.getpid()} {os.getppid()}')
+    if mode == 'deferred':
+        if os.environ.get('FIXTURE_SIGNAL'):
+            signal.raise_signal(signal.SIGTERM)
+        return 23
     if mode != 'pending':
         return 7
     # Let the executor finish draining before this child is allowed to exit.
@@ -37,7 +42,12 @@ def collect_adopted(pid, gate):
 
 
 class ShellExitTest(unittest.TestCase):
-    def check_exit(self, root, ending):
+    def check_exit(self, root, ending, variant, outcome):
+        env = os.environ.copy()
+        for key in ('FIXTURE_STEAL_WAIT', 'FIXTURE_SIGNAL'):
+            env.pop(key, None)
+        if variant:
+            env[variant] = '1'
         # The tokenizer splits on whitespace, including inside path names.
         (root / 'python').symlink_to(sys.executable)
         (root / 'child.py').symlink_to(Path(__file__).resolve())
@@ -45,8 +55,9 @@ class ShellExitTest(unittest.TestCase):
         with os.fdopen(read_fd, 'rb') as reader, os.fdopen(write_fd, 'wb', 0) as gate:
             commands = (f'exec ./python -I child.py --child completed {read_fd}\n'
                         f'exec ./python -I child.py --child pending {read_fd}\n'
+                        f'exec ./python -I child.py --child deferred {read_fd}\n'
                         + ending)
-            with subprocess.Popen([SHELL], cwd=root, pass_fds=(read_fd,), text=True,
+            with subprocess.Popen([SHELL], cwd=root, env=env, pass_fds=(read_fd,), text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as shell:
                 reader.close()
@@ -65,7 +76,10 @@ class ShellExitTest(unittest.TestCase):
         self.assertEqual(shell.returncode, 0, stderr)
         self.assertTrue((root / 'pending').exists(), stderr)
         completed, first_parent = map(int, (root / 'completed').read_text().split())
-        self.assertEqual((first_parent, parent), (shell.pid, shell.pid))
+        deferred, last_parent = map(int, (root / 'deferred').read_text().split())
+        self.assertEqual((first_parent, parent, last_parent), (shell.pid,) * 3)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(deferred, os.WNOHANG)
         self.assertTrue(live, 'child must be alive and waitable after shell exit')
         self.assertEqual(int((root / 'adopted').read_text()), os.getpid())
         self.assertEqual(waited, pending)
@@ -74,12 +88,17 @@ class ShellExitTest(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(pending, os.WNOHANG)
 
-        # The fixture trace identifies the PID. Production currently emits
-        # only the wait diagnostic, with no pending-at-exit receipt.
+        # Compare the shell's own receipts with independent child records.
+        failure = f'Failed to wait for child process: {os.strerror(errno.EIO)}\n'
         self.assertEqual(stderr, f'fixture collected {completed}\n'
                          'Command exited with status 7\n'
                          f'fixture unresolved {pending}\n'
-                         f'Failed to wait for child process: {os.strerror(errno.EIO)}\n')
+                         f'{failure}fixture scan {pending}\n'
+                         f'fixture deferred {deferred}\n'
+                         f'{failure}fixture scan {pending}\n'
+                         f'fixture scan {deferred}\n'
+                         f'exec: child {pending} pending at exit\n'
+                         f'exec: child {deferred} {outcome}\n')
         self.assertFalse((root / 'must-not-run').exists())
         self.assertEqual(stdout.count('Exiting Neurodeck shell...'), int(bool(ending)))
         self.assertEqual(stdout.count('Exiting Neurodeck shell. Goodbye!'), 1)
@@ -87,8 +106,13 @@ class ShellExitTest(unittest.TestCase):
 
     def test_live_child_at_exit(self):
         for ending in ('exit\nexec ./python -I child.py --child must-not-run 0\n', ''):
-            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
-                self.check_exit(Path(directory), ending)
+            for variant, outcome in (
+                (None, 'exited with status 23'),
+                ('FIXTURE_SIGNAL', f'killed by signal {signal.SIGTERM}'),
+                ('FIXTURE_STEAL_WAIT', 'no longer waitable'),
+            ):
+                with self.subTest(ending=ending, variant=variant), tempfile.TemporaryDirectory() as directory:
+                    self.check_exit(Path(directory), ending, variant, outcome)
 
 
 if __name__ == '__main__':

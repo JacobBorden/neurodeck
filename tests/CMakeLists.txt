@@ -81,7 +81,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid")
     add_test(NAME ShellExitReparenting COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_shell_exit.py $<TARGET_FILE:neurodeck_shell_exit_probe>)
-    set_tests_properties(ShellExitReparenting PROPERTIES TIMEOUT 25 ENVIRONMENT "LC_ALL=C")
+    set_tests_properties(ShellExitReparenting PROPERTIES TIMEOUT 45 ENVIRONMENT "LC_ALL=C")
 endif()
 
 # Test the actual shell loop rather than the dispatch simulation in unit tests.
