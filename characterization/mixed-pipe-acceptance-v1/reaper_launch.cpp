@@ -1,15 +1,18 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -17,9 +20,13 @@ namespace {
 constexpr char self[] = "/proc/self/exe";
 constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
+constexpr char startup[] = "--startup-fixture";
+constexpr char no_ack[] = "--no-ack";
+constexpr char wrong_ack[] = "--wrong-ack";
+constexpr char extra_ack[] = "--extra-ack";
 constexpr char pool[] = "--pool-fixture";
 constexpr char wait_errors[] = "--wait-errors-fixture";
-constexpr char shutdown[] = "--shutdown-fixture";
+constexpr char shutdown_mode[] = "--shutdown-fixture";
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -28,15 +35,50 @@ void require(bool condition, const char* message) {
     }
 }
 
-pid_t spawn_with_stream(char* const args[], int source, int destination) {
+struct DescriptorPair {
+    int ends[2] = {-1, -1};
+
+    DescriptorPair() = default;
+    DescriptorPair(const DescriptorPair&) = delete;
+    DescriptorPair& operator=(const DescriptorPair&) = delete;
+
+    void close_end(int index) {
+        require(close(ends[index]) == 0, "close descriptor");
+        ends[index] = -1;
+    }
+
+    ~DescriptorPair() {
+        for (int fd : ends) {
+            if (fd >= 0) close(fd);
+        }
+    }
+};
+
+struct SpawnResult {
+    pid_t pid;
+    int error;
+};
+
+SpawnResult spawn_image(const char* image, char* const args[], int source, int destination,
+                        const DescriptorPair* ack = nullptr) {
     posix_spawn_file_actions_t actions;
     require(posix_spawn_file_actions_init(&actions) == 0, "file actions init");
     require(posix_spawn_file_actions_adddup2(&actions, source, destination) == 0, "dup2 action");
+    if (ack) {
+        // Reuse the pipe's read descriptor in the helper. The original
+        // writer stays close-on-exec and no ambient descriptor is replaced.
+        require(posix_spawn_file_actions_adddup2(&actions, ack->ends[1], ack->ends[0]) == 0, "ack action");
+    }
     pid_t pid = -1;
-    const int error = posix_spawn(&pid, self, &actions, nullptr, args, environ);
+    const int error = posix_spawn(&pid, image, &actions, nullptr, args, environ);
     require(posix_spawn_file_actions_destroy(&actions) == 0, "file actions destroy");
-    require(error == 0 && pid > 0, "spawn fixture");
-    return pid;
+    return {error == 0 ? pid : -1, error};
+}
+
+pid_t spawn_with_stream(char* const args[], int source, int destination) {
+    const auto child = spawn_image(self, args, source, destination);
+    require(child.error == 0 && child.pid > 0, "spawn fixture");
+    return child.pid;
 }
 
 std::string capture(int fd) {
@@ -65,15 +107,110 @@ int collect(pid_t pid) {
     return WEXITSTATUS(collect_status(pid));
 }
 
+enum class Startup { spawn_error, missing, malformed, ready };
+
+struct LaunchResult {
+    SpawnResult child;
+    Startup startup;
+};
+
+Startup read_startup(int fd) {
+    // Require a single '+' and EOF. A valid prefix alone is insufficient.
+    Startup state = Startup::missing;
+    for (;;) {
+        char byte = 0;
+        const ssize_t count = read(fd, &byte, 1);
+        if (count == -1 && errno == EINTR) continue;
+        if (count == 0) return state;
+        require(count == 1, "read startup acknowledgement");
+        state = state == Startup::missing && byte == '+' ? Startup::ready : Startup::malformed;
+    }
+}
+
+LaunchResult launch_helper(const char* image, const char* mode, char* target, int source,
+                           int destination, char* option = nullptr, char* script = nullptr) {
+    DescriptorPair ack;
+    require(pipe2(ack.ends, O_CLOEXEC) == 0, "startup pipe");
+    auto descriptor = std::to_string(ack.ends[0]);
+    char* args[] = {const_cast<char*>(image), const_cast<char*>(mode), descriptor.data(),
+                    target, option, script, nullptr};
+    const auto child = spawn_image(image, args, source, destination, &ack);
+    ack.close_end(1);
+    if (child.error) return {child, Startup::spawn_error};
+    require(child.pid > 0, "spawned helper PID");
+    return {child, read_startup(ack.ends[0])};
+}
+
+int run_helper(char** argv) {
+    int fd = -1;
+    const char* end = argv[2] + std::strlen(argv[2]);
+    const auto parsed = std::from_chars(argv[2], end, fd);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || fd <= STDERR_FILENO ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) return 127;
+
+    const std::string_view mode = argv[1];
+    if (mode == no_ack) return 127;
+    std::string_view frame = "+";
+    if (mode == wrong_ack) frame = "?";
+    if (mode == extra_ack) frame = "++";
+    ssize_t sent;
+    do {
+        sent = write(fd, frame.data(), frame.size());
+    } while (sent == -1 && errno == EINTR);
+    if (sent != static_cast<ssize_t>(frame.size()) || mode != launch) return 127;
+
+    execvp(argv[3], argv + 3);
+    const int error = errno;
+    close(fd);
+    std::cerr << "Failed to execute command '" << argv[3] << "': " << std::strerror(error) << '\n';
+    return EXIT_FAILURE;
+}
+
+void check_startup() {
+    DescriptorPair gate;
+    require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate.ends) == 0, "target gate");
+    char shell[] = "/bin/sh";
+    char option[] = "-c";
+    char script[] = "read -r line && [ \"$line\" = go ] && echo \"$$\" >&0 && exit 127";
+
+    const auto failed = launch_helper("/proc/self/neurodeck-missing", launch, shell, gate.ends[0], STDIN_FILENO);
+    if (failed.child.error) {
+        require(failed.startup == Startup::spawn_error && failed.child.error == ENOENT &&
+                    failed.child.pid == -1, "missing helper must preserve spawn error");
+    } else {
+        // Some spawn implementations report image setup failure in the child.
+        require(collect(failed.child.pid) == 127 && failed.startup == Startup::missing,
+                "missing helper image must not count as a target exit");
+    }
+
+    const auto check_failure = [&](const char* mode, Startup expected) {
+        const auto result = launch_helper(self, mode, shell, gate.ends[0], STDIN_FILENO);
+        require(result.child.pid > 0 && collect(result.child.pid) == 127, "helper setup exit");
+        require(result.startup == expected, "incorrect startup failure classification");
+    };
+    check_failure(no_ack, Startup::missing);
+    check_failure(wrong_ack, Startup::malformed);
+    check_failure(extra_ack, Startup::malformed);
+
+    const auto ready = launch_helper(self, launch, shell, gate.ends[0], STDIN_FILENO, option, script);
+    gate.close_end(0);
+    require(ready.startup == Startup::ready, "expected helper acknowledgement");
+    require(waitpid(ready.child.pid, nullptr, WNOHANG) == 0, "target must remain live after startup EOF");
+    require(write(gate.ends[1], "go\n", 3) == 3, "release target");
+    require(capture(gate.ends[1]) == std::to_string(ready.child.pid) + "\n", "target must report spawned PID");
+    require(collect(ready.child.pid) == 127, "preserve ordinary target exit 127");
+    std::cout << "Spawn error, missing and malformed acknowledgements, live target EOF and exit 127 matched\n";
+}
+
 void check_launch(char* target, int stream, int expected_status, const std::string& expected_output) {
     int output[2];
     require(pipe2(output, O_CLOEXEC) == 0, "capture pipe");
-    char* args[] = {const_cast<char*>(self), const_cast<char*>(launch), target, nullptr};
-    const pid_t pid = spawn_with_stream(args, output[1], stream);
+    const auto result = launch_helper(self, launch, target, output[1], stream);
+    require(result.startup == Startup::ready, "later launch helper startup");
     close(output[1]);
     const std::string observed = capture(output[0]);
     close(output[0]);
-    require(collect(pid) == expected_status, "later launch exit status");
+    require(collect(result.child.pid) == expected_status, "later launch exit status");
     require(observed == expected_output, "later launch output");
 }
 
@@ -388,7 +525,7 @@ void check_shutdown() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], shutdown) == 0) {
+    if (argc == 2 && std::strcmp(argv[1], shutdown_mode) == 0) {
         check_shutdown();
         return EXIT_SUCCESS;
     }
@@ -404,11 +541,13 @@ int main(int argc, char** argv) {
         char byte = 0;
         return read(STDIN_FILENO, &byte, 1) == 1 && byte == 'x' ? 19 : 1;
     }
-    if (argc == 3 && std::strcmp(argv[1], launch) == 0) {
-        execvp(argv[2], argv + 2);
-        const int error = errno;
-        std::cerr << "Failed to execute command '" << argv[2] << "': " << std::strerror(error) << '\n';
-        return EXIT_FAILURE;
+    if (argc == 2 && std::strcmp(argv[1], startup) == 0) {
+        check_startup();
+        return EXIT_SUCCESS;
+    }
+    if (argc >= 4 && (std::strcmp(argv[1], launch) == 0 || std::strcmp(argv[1], no_ack) == 0 ||
+                      std::strcmp(argv[1], wrong_ack) == 0 || std::strcmp(argv[1], extra_ack) == 0)) {
+        return run_helper(argv);
     }
     require(argc == 3, "supply an absent absolute path and executable shebang-free text file");
 

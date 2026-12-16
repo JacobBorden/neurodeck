@@ -76,6 +76,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         LINK_FLAGS "-Wl,--wrap=pipe,--wrap=fork,--wrap=waitpid,--wrap=poll,--wrap=read")
     gtest_discover_tests(neurodeck_exec_launch_tests PROPERTIES TIMEOUT 10)
 
+    find_package(Threads REQUIRED)
+    add_executable(neurodeck_reaper_probe ../characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp)
+    target_link_libraries(neurodeck_reaper_probe PRIVATE Threads::Threads)
+    add_test(NAME LaunchHelperStartup COMMAND neurodeck_reaper_probe --startup-fixture)
+    set_tests_properties(LaunchHelperStartup PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
+
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
     target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl)
     set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid")

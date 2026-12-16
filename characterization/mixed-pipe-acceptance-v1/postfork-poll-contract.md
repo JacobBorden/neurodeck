@@ -155,8 +155,8 @@ supported. Use a separate supervisor to clean up fixture children.
 The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
 It checks the exact ENOENT bytes and EXIT_FAILURE, ENOEXEC shell fallback,
 and an earlier gated child reaped by a worker with no subsequent launch.
-Shell integration, the record table, startup failures and shutdown still
-require testing. From the task worktree, using a private scratch directory
+The fixtures below exercise startup and record ownership separately.
+Integration with the production shell still requires testing. From the task worktree, using a private scratch directory
 and an executable shebang-free fixture:
 
     scratch=$(mktemp -d)
@@ -167,8 +167,40 @@ and an executable shebang-free fixture:
     LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" "$scratch/missing" "$scratch/plain"
 
 The probe requires Linux procfs and open standard descriptors. It does not
-link Lua. Review the startup acknowledgement, compatibility matrix and
-shutdown behavior before integrating a worker into the shell.
+link Lua. Review the compatibility matrix and shutdown behavior before
+integrating a worker into the shell.
+
+### Linux helper startup acknowledgement
+
+Run the standalone probe built above or the Linux CTest case.
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-fixture
+    ctest --test-dir build -R '^LaunchHelperStartup$' --output-on-failure
+
+The parent creates a close-on-exec pipe. A spawn action duplicates its
+writer onto the reader's number in the child, so only this copy survives
+the first exec. The fresh helper sets close-on-exec again, writes one
+`+` byte and calls `execvp`. On target exec failure it saves errno and
+closes the writer before reporting the command error. The original ENOENT
+and executable-text fallback cases now require the same acknowledgement.
+
+| Observation | How the probe accounts for it |
+| --- | --- |
+| Spawn returns ENOENT for an absent helper image | Preserve the return error. There is no PID to wait for. |
+| EOF with no byte, including a helper setup exit of 127 | Report missing acknowledgement and collect the exact child. |
+| A wrong byte or a second byte after a valid prefix | Reject the frame and collect the exact child, even if it exits 127. |
+| Exactly one `+` followed by EOF | Helper initialization succeeded. Keep the command's diagnostic and wait status separate. |
+
+The positive case requires EOF and a live nonblocking wait before releasing
+`/bin/sh` over a socket pair. The shell replies with its own PID and exits
+127. The reply must match the spawned PID. A leaked writer would keep the
+parent and target waiting for each other until the supervisor timeout.
+
+This acknowledgement identifies helper readiness only. It cannot prove
+that a target ran after the helper wrote its byte. The PID reply supplies
+that independent evidence in the fixture. The trusted probe uses blocking
+reads under a test timeout. Production startup deadlines, cancellation,
+closed standard descriptors and shell integration remain open.
 
 ### Terminal consumption and full-pool refusal
 
