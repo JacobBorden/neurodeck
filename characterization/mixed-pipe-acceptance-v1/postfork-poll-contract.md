@@ -156,7 +156,8 @@ The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
 It checks the exact ENOENT bytes and EXIT_FAILURE, ENOEXEC shell fallback,
 and an earlier gated child reaped by a worker with no subsequent launch.
 The fixtures below exercise startup and record ownership separately.
-Integration with the production shell still requires testing. From the task worktree, using a private scratch directory
+Integration with the production shell still requires testing.
+From the task worktree, using a private scratch directory
 and an executable shebang-free fixture:
 
     scratch=$(mktemp -d)
@@ -172,10 +173,10 @@ integrating a worker into the shell.
 
 ### Linux helper startup acknowledgement
 
-Run the standalone probe built above or the Linux CTest case.
+Run the standalone probe built above or all five Linux CTest cases.
 
     LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-fixture
-    ctest --test-dir build -R '^LaunchHelperStartup$' --output-on-failure
+    ctest --test-dir build -R '^LaunchHelper' --output-on-failure
 
 The parent creates a close-on-exec pipe. A spawn action duplicates its
 writer onto the reader's number in the child, so only this copy survives

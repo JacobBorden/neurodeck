@@ -80,7 +80,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_executable(neurodeck_reaper_probe ../characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp)
     target_link_libraries(neurodeck_reaper_probe PRIVATE Threads::Threads)
     add_test(NAME LaunchHelperStartup COMMAND neurodeck_reaper_probe --startup-fixture)
-    set_tests_properties(LaunchHelperStartup PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
+    add_test(NAME LaunchHelperCommands COMMAND /bin/sh
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_helper_commands.sh $<TARGET_FILE:neurodeck_reaper_probe>)
+    add_test(NAME LaunchHelperPool COMMAND neurodeck_reaper_probe --pool-fixture)
+    add_test(NAME LaunchHelperWaitErrors COMMAND neurodeck_reaper_probe --wait-errors-fixture)
+    add_test(NAME LaunchHelperShutdown COMMAND neurodeck_reaper_probe --shutdown-fixture)
+    set_tests_properties(LaunchHelperStartup LaunchHelperCommands LaunchHelperPool
+        LaunchHelperWaitErrors LaunchHelperShutdown PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
 
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
     target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl)
