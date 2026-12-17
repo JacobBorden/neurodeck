@@ -155,7 +155,7 @@ supported. Use a separate supervisor to clean up fixture children.
 The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
 It checks the exact ENOENT bytes and EXIT_FAILURE, ENOEXEC shell fallback,
 and an earlier gated child reaped by a worker with no subsequent launch.
-The fixtures below exercise startup and record ownership separately.
+The timeout fixture exercises startup and record ownership together.
 Integration with the production shell still requires testing.
 From the task worktree, using a private scratch directory
 and an executable shebang-free fixture:
@@ -173,7 +173,7 @@ integrating a worker into the shell.
 
 ### Linux helper startup acknowledgement
 
-Run the standalone probe built above or all five Linux CTest cases.
+Run the standalone probe built above or all six Linux CTest cases.
 
     LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-fixture
     ctest --test-dir build -R '^LaunchHelper' --output-on-failure
@@ -194,14 +194,38 @@ and executable-text fallback cases now require the same acknowledgement.
 
 The positive case requires EOF and a live nonblocking wait before releasing
 `/bin/sh` over a socket pair. The shell replies with its own PID and exits
-127. The reply must match the spawned PID. A leaked writer would keep the
-parent and target waiting for each other until the supervisor timeout.
-
+127. The reply must match the spawned PID. A leaked writer now causes a startup timeout.
 This acknowledgement identifies helper readiness only. It cannot prove
 that a target ran after the helper wrote its byte. The PID reply supplies
-that independent evidence in the fixture. The trusted probe uses blocking
-reads under a test timeout. Production startup deadlines, cancellation,
-closed standard descriptors and shell integration remain open.
+that independent evidence in the fixture.
+
+### Linux helper startup timeout
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-timeout-fixture
+
+The probe polls a nonblocking acknowledgement pipe against one steady-clock
+deadline. An interrupted poll or a partial frame leaves the deadline unchanged.
+The ordinary probe cases allow three seconds after spawn for the full frame.
+The timeout case starts a 100 ms budget after a separate socket confirms
+the helper has reached its gate. The two-second upper bound allows for
+scheduling delays. The ten-second supervisor covers the whole test, including
+gate setup and cleanup. These are fixture thresholds only.
+
+| Gate held | Required result after timeout and release |
+| --- | --- |
+| Before the first byte | The helper can still write a late `+` and exit 19. Its reader stays open through collection so the write cannot trigger SIGPIPE. |
+| After `+`, before EOF | The reader consumed the byte but never reported readiness. No bytes remain when the helper exits 19. |
+
+With both gates closed, a nonblocking scan must see both exact PIDs live.
+A third request must fail before any setup or spawn. Release one gate at
+a time and drive the same pool scan directly. Each PID must yield one exit
+record, then ECHILD on an independent wait. Only its own slot can be
+reserved again. A late byte cannot turn a timeout into a successful launch.
+
+This fixture does not cancel a child or guarantee that a timed-out helper
+will never run its target. The test controls both helpers and keeps their
+readers alive. Production deadline policy, cancellation, closed standard
+descriptors and shell integration remain open.
 
 ### Terminal consumption and full-pool refusal
 

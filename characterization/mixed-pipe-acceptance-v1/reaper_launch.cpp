@@ -11,6 +11,7 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -21,6 +22,9 @@ constexpr char self[] = "/proc/self/exe";
 constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
 constexpr char startup[] = "--startup-fixture";
+constexpr char startup_timeout[] = "--startup-timeout-fixture";
+constexpr char stall_before[] = "--stall-before-ack";
+constexpr char stall_after[] = "--stall-after-ack";
 constexpr char no_ack[] = "--no-ack";
 constexpr char wrong_ack[] = "--wrong-ack";
 constexpr char extra_ack[] = "--extra-ack";
@@ -107,38 +111,61 @@ int collect(pid_t pid) {
     return WEXITSTATUS(collect_status(pid));
 }
 
-enum class Startup { spawn_error, missing, malformed, ready };
+using Clock = std::chrono::steady_clock;
+enum class Startup { spawn_error, missing, malformed, ready, timed_out };
 
 struct LaunchResult {
     SpawnResult child;
     Startup startup;
 };
 
-Startup read_startup(int fd) {
+Startup read_startup(int fd, Clock::time_point deadline) {
     // Require a single '+' and EOF. A valid prefix alone is insufficient.
     Startup state = Startup::missing;
     for (;;) {
+        // Neither an interruption nor a partial frame renews the budget.
+        const auto now = Clock::now();
+        if (now >= deadline) return Startup::timed_out;
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+        pollfd reader{fd, POLLIN, 0};
+        const int result = poll(&reader, 1, static_cast<int>(remaining.count()));
+        if (result == -1 && errno == EINTR) continue;
+        require(result >= 0, "poll startup acknowledgement");
+        if (result == 0 || Clock::now() >= deadline) return Startup::timed_out;
+
+        // POLLHUP can arrive with the last byte still buffered.
         char byte = 0;
         const ssize_t count = read(fd, &byte, 1);
-        if (count == -1 && errno == EINTR) continue;
+        if (count == -1 && (errno == EINTR || errno == EAGAIN)) continue;
         if (count == 0) return state;
         require(count == 1, "read startup acknowledgement");
         state = state == Startup::missing && byte == '+' ? Startup::ready : Startup::malformed;
     }
 }
 
-LaunchResult launch_helper(const char* image, const char* mode, char* target, int source,
-                           int destination, char* option = nullptr, char* script = nullptr) {
-    DescriptorPair ack;
-    require(pipe2(ack.ends, O_CLOEXEC) == 0, "startup pipe");
+SpawnResult spawn_helper(DescriptorPair& ack, const char* image, const char* mode, char* target,
+                         int source, int destination, char* option = nullptr, char* script = nullptr) {
+    require(pipe2(ack.ends, O_CLOEXEC | O_NONBLOCK) == 0, "startup pipe");
     auto descriptor = std::to_string(ack.ends[0]);
     char* args[] = {const_cast<char*>(image), const_cast<char*>(mode), descriptor.data(),
                     target, option, script, nullptr};
     const auto child = spawn_image(image, args, source, destination, &ack);
     ack.close_end(1);
+    return child;
+}
+
+LaunchResult launch_helper(const char* image, const char* mode, char* target, int source,
+                           int destination, char* option = nullptr, char* script = nullptr) {
+    DescriptorPair ack;
+    const auto child = spawn_helper(ack, image, mode, target, source, destination, option, script);
     if (child.error) return {child, Startup::spawn_error};
     require(child.pid > 0, "spawned helper PID");
-    return {child, read_startup(ack.ends[0])};
+    return {child, read_startup(ack.ends[0], Clock::now() + std::chrono::seconds(3))};
+}
+
+bool wait_at_startup_gate() {
+    char release = 0;
+    return write(STDIN_FILENO, "g", 1) == 1 && read(STDIN_FILENO, &release, 1) == 1 && release == 'x';
 }
 
 int run_helper(char** argv) {
@@ -150,6 +177,7 @@ int run_helper(char** argv) {
 
     const std::string_view mode = argv[1];
     if (mode == no_ack) return 127;
+    if (mode == stall_before && !wait_at_startup_gate()) return 127;
     std::string_view frame = "+";
     if (mode == wrong_ack) frame = "?";
     if (mode == extra_ack) frame = "++";
@@ -157,7 +185,10 @@ int run_helper(char** argv) {
     do {
         sent = write(fd, frame.data(), frame.size());
     } while (sent == -1 && errno == EINTR);
-    if (sent != static_cast<ssize_t>(frame.size()) || mode != launch) return 127;
+    if (sent != static_cast<ssize_t>(frame.size())) return 127;
+    if (mode == stall_after && !wait_at_startup_gate()) return 127;
+    if (mode == stall_before || mode == stall_after) return 19;
+    if (mode != launch) return 127;
 
     execvp(argv[3], argv + 3);
     const int error = errno;
@@ -344,6 +375,73 @@ void check_refusal(PoolFixture& fixture, int accepted) {
     require(fixture.launch_gated(refused_gate) == nullptr, "full pool must refuse launch");
     require(refused_gate == -1 && fixture.setups == accepted && fixture.spawns == accepted,
             "refusal must precede resource setup and spawn");
+}
+
+void check_startup_timeout() {
+    PoolFixture fixture;
+    struct StalledHelper {
+        DescriptorPair gate;
+        DescriptorPair ack;
+        Slot* slot = nullptr;
+        pid_t spawned = -1;
+    };
+    StalledHelper before, after;
+    auto stall = [&](StalledHelper& helper, const char* mode) {
+        helper.slot = fixture.reserve();
+        require(helper.slot != nullptr, "reserve startup slot");
+        ++fixture.setups;
+        require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, helper.gate.ends) == 0, "startup gate");
+        char target[] = "/bin/false";
+        const auto child = spawn_helper(helper.ack, self, mode, target, helper.gate.ends[0], STDIN_FILENO);
+        require(child.error == 0 && child.pid > 0, "spawn stalled helper");
+        ++fixture.spawns;
+        helper.spawned = child.pid;
+        helper.slot->pid = child.pid;
+        helper.gate.close_end(0);
+
+        // Start the fixture clock only after the helper reaches the selected gate.
+        char marker = 0;
+        require(read(helper.gate.ends[1], &marker, 1) == 1 && marker == 'g', "helper reached startup gate");
+        const auto start = Clock::now();
+        const auto deadline = start + std::chrono::milliseconds(100);
+        const auto result = read_startup(helper.ack.ends[0], deadline);
+        const auto done = Clock::now();
+        require(result == Startup::timed_out && done >= deadline && done < start + std::chrono::seconds(2),
+                "stalled acknowledgement must time out within the fixture bound");
+        helper.slot->state.store(SlotState::pending, std::memory_order_release);
+    };
+    stall(before, stall_before);
+    stall(after, stall_after);
+    fixture.scan(waitpid);
+    require(before.slot->observed_live.load() && after.slot->observed_live.load() &&
+                fixture.consumed.load() == 0, "both timed-out helpers must remain live");
+    check_refusal(fixture, 2);
+
+    auto retire = [&](StalledHelper& helper, std::size_t index, const char* unread) {
+        const pid_t pid = helper.spawned;
+        require(helper.slot->pid == pid, "retain the original spawn PID across timeout");
+        require(write(helper.gate.ends[1], "x", 1) == 1, "release stalled helper");
+        await_observation([&] {
+            fixture.scan(waitpid);
+            return helper.slot->state.load() == SlotState::free;
+        }, "reap timed-out helper");
+        fixture.scan(waitpid);
+        require(fixture.consumed.load() == index + 1, "charge each timed-out helper once");
+        check_record(fixture.records[index], pid);
+        require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "timeout PID already reaped");
+        // Keep the reader alive through retirement so a late byte cannot cause SIGPIPE.
+        require(capture(helper.ack.ends[0]) == unread, "unexpected bytes after timeout");
+    };
+    retire(before, 0, "+");
+    require(fixture.reserve() == before.slot && after.slot->state.load() == SlotState::pending,
+            "only the retired slot may be reused");
+    check_refusal(fixture, 2);
+    retire(after, 1, "");
+    require(fixture.reserve() == after.slot, "second slot available after retirement");
+    // These two test reservations never spawned replacements.
+    before.slot->state.store(SlotState::free);
+    after.slot->state.store(SlotState::free);
+    std::cout << "Both startup deadlines expired with live PIDs and exactly one retirement each\n";
 }
 
 void check_pool() {
@@ -541,11 +639,16 @@ int main(int argc, char** argv) {
         char byte = 0;
         return read(STDIN_FILENO, &byte, 1) == 1 && byte == 'x' ? 19 : 1;
     }
+    if (argc == 2 && std::strcmp(argv[1], startup_timeout) == 0) {
+        check_startup_timeout();
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && std::strcmp(argv[1], startup) == 0) {
         check_startup();
         return EXIT_SUCCESS;
     }
     if (argc >= 4 && (std::strcmp(argv[1], launch) == 0 || std::strcmp(argv[1], no_ack) == 0 ||
+                      std::strcmp(argv[1], stall_before) == 0 || std::strcmp(argv[1], stall_after) == 0 ||
                       std::strcmp(argv[1], wrong_ack) == 0 || std::strcmp(argv[1], extra_ack) == 0)) {
         return run_helper(argv);
     }
