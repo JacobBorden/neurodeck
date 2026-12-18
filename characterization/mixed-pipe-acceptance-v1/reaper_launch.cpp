@@ -23,6 +23,7 @@ constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
 constexpr char startup[] = "--startup-fixture";
 constexpr char startup_timeout[] = "--startup-timeout-fixture";
+constexpr char startup_cancel[] = "--startup-cancel-fixture";
 constexpr char stall_before[] = "--stall-before-ack";
 constexpr char stall_after[] = "--stall-after-ack";
 constexpr char no_ack[] = "--no-ack";
@@ -112,14 +113,14 @@ int collect(pid_t pid) {
 }
 
 using Clock = std::chrono::steady_clock;
-enum class Startup { spawn_error, missing, malformed, ready, timed_out };
+enum class Startup { spawn_error, missing, malformed, ready, timed_out, cancelled };
 
 struct LaunchResult {
     SpawnResult child;
     Startup startup;
 };
 
-Startup read_startup(int fd, Clock::time_point deadline) {
+Startup read_startup(int fd, Clock::time_point deadline, int cancel_fd = -1) {
     // Require a single '+' and EOF. A valid prefix alone is insufficient.
     Startup state = Startup::missing;
     for (;;) {
@@ -127,11 +128,17 @@ Startup read_startup(int fd, Clock::time_point deadline) {
         const auto now = Clock::now();
         if (now >= deadline) return Startup::timed_out;
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-        pollfd reader{fd, POLLIN, 0};
-        const int result = poll(&reader, 1, static_cast<int>(remaining.count()));
+        // A borrowed one-shot pipe stays readable once cancellation is requested.
+        // poll ignores the negative descriptor in non-cancellable calls.
+        pollfd readers[] = {{fd, POLLIN, 0}, {cancel_fd, POLLIN, 0}};
+        const int result = poll(readers, 2, static_cast<int>(remaining.count()));
         if (result == -1 && errno == EINTR) continue;
         require(result >= 0, "poll startup acknowledgement");
         if (result == 0 || Clock::now() >= deadline) return Startup::timed_out;
+
+        // Until the deadline, a simultaneous request takes priority over the frame.
+        if (readers[1].revents & POLLIN) return Startup::cancelled;
+        require(readers[1].revents == 0, "unexpected cancellation pipe event");
 
         // POLLHUP can arrive with the last byte still buffered.
         char byte = 0;
@@ -377,7 +384,49 @@ void check_refusal(PoolFixture& fixture, int accepted) {
             "refusal must precede resource setup and spawn");
 }
 
-void check_startup_timeout() {
+void request_cancel(int writer) {
+    require(write(writer, "c", 1) == 1, "send startup cancellation");
+}
+
+void check_cancel_priority() {
+    DescriptorPair cancel;
+    require(pipe2(cancel.ends, O_CLOEXEC | O_NONBLOCK) == 0, "cancel priority pipe");
+    for (bool requested : {false, true}) {
+        DescriptorPair ack;
+        require(pipe2(ack.ends, O_CLOEXEC | O_NONBLOCK) == 0, "ready frame pipe");
+        require(write(ack.ends[1], "+", 1) == 1, "ready frame");
+        ack.close_end(1);
+        if (requested) request_cancel(cancel.ends[1]);
+        const auto result = read_startup(ack.ends[0], Clock::now() + std::chrono::seconds(3), cancel.ends[0]);
+        require(result == (requested ? Startup::cancelled : Startup::ready), "cancellation precedence");
+        require(capture(ack.ends[0]) == (requested ? "+" : ""), "cancel before consuming a ready frame");
+    }
+}
+
+void cancel_stalled_wait(int reader) {
+    DescriptorPair cancel;
+    require(pipe2(cancel.ends, O_CLOEXEC | O_NONBLOCK) == 0, "startup cancellation pipe");
+    std::thread requester([&] {
+        // The helper has signalled its gate. Any prefix is already buffered
+        // and no more data can arrive until we release the helper.
+        await_observation([&] {
+            pollfd ack{reader, POLLIN, 0};
+            const int result = poll(&ack, 1, 0);
+            if (result == -1 && errno == EINTR) return false;
+            require(result >= 0, "observe startup prefix");
+            return result == 0;
+        }, "reader must consume the prefix before cancellation");
+        request_cancel(cancel.ends[1]);
+    });
+    const auto start = Clock::now();
+    const auto result = read_startup(reader, start + std::chrono::seconds(3), cancel.ends[0]);
+    const auto done = Clock::now();
+    requester.join();
+    require(result == Startup::cancelled && done < start + std::chrono::seconds(2),
+            "cancellation must wake the startup wait before timeout");
+}
+
+void check_stalled_startup(Startup expected) {
     PoolFixture fixture;
     struct StalledHelper {
         DescriptorPair gate;
@@ -402,35 +451,39 @@ void check_startup_timeout() {
         // Start the fixture clock only after the helper reaches the selected gate.
         char marker = 0;
         require(read(helper.gate.ends[1], &marker, 1) == 1 && marker == 'g', "helper reached startup gate");
-        const auto start = Clock::now();
-        const auto deadline = start + std::chrono::milliseconds(100);
-        const auto result = read_startup(helper.ack.ends[0], deadline);
-        const auto done = Clock::now();
-        require(result == Startup::timed_out && done >= deadline && done < start + std::chrono::seconds(2),
-                "stalled acknowledgement must time out within the fixture bound");
+        if (expected == Startup::cancelled) {
+            cancel_stalled_wait(helper.ack.ends[0]);
+        } else {
+            const auto start = Clock::now();
+            const auto deadline = start + std::chrono::milliseconds(100);
+            const auto result = read_startup(helper.ack.ends[0], deadline);
+            const auto done = Clock::now();
+            require(result == Startup::timed_out && done >= deadline && done < start + std::chrono::seconds(2),
+                    "stalled acknowledgement must time out within the fixture bound");
+        }
         helper.slot->state.store(SlotState::pending, std::memory_order_release);
     };
     stall(before, stall_before);
     stall(after, stall_after);
     fixture.scan(waitpid);
     require(before.slot->observed_live.load() && after.slot->observed_live.load() &&
-                fixture.consumed.load() == 0, "both timed-out helpers must remain live");
+                fixture.consumed.load() == 0, "both stalled helpers must remain live");
     check_refusal(fixture, 2);
 
     auto retire = [&](StalledHelper& helper, std::size_t index, const char* unread) {
         const pid_t pid = helper.spawned;
-        require(helper.slot->pid == pid, "retain the original spawn PID across timeout");
+        require(helper.slot->pid == pid, "retain the original spawn PID across interrupted startup");
         require(write(helper.gate.ends[1], "x", 1) == 1, "release stalled helper");
         await_observation([&] {
             fixture.scan(waitpid);
             return helper.slot->state.load() == SlotState::free;
-        }, "reap timed-out helper");
+        }, "reap stalled helper");
         fixture.scan(waitpid);
-        require(fixture.consumed.load() == index + 1, "charge each timed-out helper once");
+        require(fixture.consumed.load() == index + 1, "charge each stalled helper once");
         check_record(fixture.records[index], pid);
-        require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "timeout PID already reaped");
+        require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "stalled PID already reaped");
         // Keep the reader alive through retirement so a late byte cannot cause SIGPIPE.
-        require(capture(helper.ack.ends[0]) == unread, "unexpected bytes after timeout");
+        require(capture(helper.ack.ends[0]) == unread, "unexpected bytes after interrupted startup");
     };
     retire(before, 0, "+");
     require(fixture.reserve() == before.slot && after.slot->state.load() == SlotState::pending,
@@ -441,7 +494,8 @@ void check_startup_timeout() {
     // These two test reservations never spawned replacements.
     before.slot->state.store(SlotState::free);
     after.slot->state.store(SlotState::free);
-    std::cout << "Both startup deadlines expired with live PIDs and exactly one retirement each\n";
+    std::cout << (expected == Startup::cancelled ? "Both startup waits cancelled" : "Both startup deadlines expired")
+              << " with live PIDs and exactly one retirement each\n";
 }
 
 void check_pool() {
@@ -640,7 +694,12 @@ int main(int argc, char** argv) {
         return read(STDIN_FILENO, &byte, 1) == 1 && byte == 'x' ? 19 : 1;
     }
     if (argc == 2 && std::strcmp(argv[1], startup_timeout) == 0) {
-        check_startup_timeout();
+        check_stalled_startup(Startup::timed_out);
+        return EXIT_SUCCESS;
+    }
+    if (argc == 2 && std::strcmp(argv[1], startup_cancel) == 0) {
+        check_cancel_priority();
+        check_stalled_startup(Startup::cancelled);
         return EXIT_SUCCESS;
     }
     if (argc == 2 && std::strcmp(argv[1], startup) == 0) {

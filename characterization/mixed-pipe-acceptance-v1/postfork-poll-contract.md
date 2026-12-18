@@ -155,7 +155,7 @@ supported. Use a separate supervisor to clean up fixture children.
 The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
 It checks the exact ENOENT bytes and EXIT_FAILURE, ENOEXEC shell fallback,
 and an earlier gated child reaped by a worker with no subsequent launch.
-The timeout fixture exercises startup and record ownership together.
+The timeout and cancellation fixtures exercise startup and record ownership together.
 Integration with the production shell still requires testing.
 From the task worktree, using a private scratch directory
 and an executable shebang-free fixture:
@@ -226,6 +226,31 @@ This fixture does not cancel a child or guarantee that a timed-out helper
 will never run its target. The test controls both helpers and keeps their
 readers alive. Production deadline policy, cancellation, closed standard
 descriptors and shell integration remain open.
+
+### Cancelling a Linux helper startup wait
+
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-cancel-fixture
+
+The caller owns a separate one-shot pipe for each wait. The reader polls
+its borrowed descriptor alongside the acknowledgement. A byte requests
+cancellation and remains unread until the caller closes the pipe. Once
+the deadline expires, timeout wins. Before then, if the same poll reports
+both channels ready, cancellation wins and leaves the frame untouched.
+The probe checks this with a complete frame and repeats the read on a
+fresh frame with no request to verify ordinary readiness.
+
+Hold the helpers at the same two gates as the timeout test. A separate
+thread requests cancellation once the acknowledgement pipe is empty.
+At the second gate this requires the reader to consume the buffered
+`+` first. Each wait must return cancelled within two seconds, ahead of
+its three-second deadline. Both helpers must remain live and occupy
+their original slots. Apply the same refusal, late write, exact-PID
+retirement and slot reuse checks as for timeout.
+
+Only the acknowledgement wait ends. The fixture sends no signal and
+keeps the reader open through retirement. A real helper could still run
+its target. Stopping a command, handling terminal interrupts and wiring
+cancellation into the shell remain open.
 
 ### Terminal consumption and full-pool refusal
 
