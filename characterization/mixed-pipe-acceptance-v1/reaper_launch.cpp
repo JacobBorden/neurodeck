@@ -286,13 +286,23 @@ void check_closed_stdio(char* closed) {
         const auto result = launch_helper(self, launch, const_cast<char*>(self), gate.ends[0], stream,
                                           const_cast<char*>(stdio_target), layout.data());
         gate.close_end(0);
-        check_stdio(closed);
-        require(result.startup == Startup::ready, "closed stdio acknowledgement");
         const pid_t pid = result.child.pid;
+        require(pid > 0, "spawn stdio helper");
+        if (result.startup != Startup::ready) {
+            // A broken close-on-exec policy could leak both socket ends into
+            // the target. Closing our copy alone would leave its read blocked.
+            require(shutdown(gate.ends[1], SHUT_WR) == 0, "stop stdio gate");
+            collect_status(pid);
+        }
+        require(result.startup == Startup::ready, "closed stdio acknowledgement");
         require(waitpid(pid, nullptr, WNOHANG) == 0, "target live at startup EOF");
-        require(write(gate.ends[1], "x", 1) == 1, "release stdio target");
-        require(capture(gate.ends[1]) == std::to_string(pid), "stdio target PID");
-        require(collect(pid) == 127, "stdio target status");
+        const auto sent = send(gate.ends[1], "x", 1, MSG_NOSIGNAL);
+        const auto reply = capture(gate.ends[1]);
+        const int status = collect(pid);
+        check_stdio(closed);
+        require(sent == 1, "release stdio target");
+        require(reply == std::to_string(pid), "stdio target PID");
+        require(status == 127, "stdio target status");
         require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "stdio target already collected");
     }
     check_stdio(closed);

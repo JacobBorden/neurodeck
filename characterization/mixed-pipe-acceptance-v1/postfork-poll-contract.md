@@ -218,7 +218,10 @@ the full acknowledgement and EOF while the target is live. The target
 checks that only the mapped stream may differ from the original open and
 closed set, reads a release byte on that stream and returns its PID over
 the same socket. Match the spawned PID, collect exit 127 once and verify
-ECHILD on a second wait. This exercises one mapping at a time in the
+ECHILD on a second wait. On a failed acknowledgement with a child PID,
+shut down the socket's write side and collect the child before failing
+the test. A target that inherited both socket ends could otherwise wait
+indefinitely for input. This exercises one mapping at a time in the
 standalone probe. Simultaneous capture of both output streams and production
 shell integration remain open.
 
