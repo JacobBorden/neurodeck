@@ -167,13 +167,14 @@ and an executable shebang-free fixture:
         characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp -o "$scratch/probe"
     LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" "$scratch/missing" "$scratch/plain"
 
-The probe requires Linux procfs and open standard descriptors. It does not
-link Lua. Review the compatibility matrix and shutdown behavior before
+Start the probe with Linux procfs and open standard descriptors. The
+closed-stream cases close selected descriptors themselves. The probe
+does not link Lua. Review the compatibility matrix and shutdown behavior before
 integrating a worker into the shell.
 
 ### Linux helper startup acknowledgement
 
-Run the standalone probe built above or all six Linux CTest cases.
+Run the standalone probe built above or the Linux CTest cases below.
 
     LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --startup-fixture
     ctest --test-dir build -R '^LaunchHelper' --output-on-failure
@@ -198,6 +199,28 @@ The positive case requires EOF and a live nonblocking wait before releasing
 This acknowledgement identifies helper readiness only. It cannot prove
 that a target ran after the helper wrote its byte. The PID reply supplies
 that independent evidence in the fixture.
+
+### Linux helper startup with closed standard descriptors
+
+    ctest --test-dir build -R '^LaunchHelperClosedStdio' --output-on-failure
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --closed-stdio-fixture 012
+
+Each test runs in its own process. The suffix lists the descriptors closed
+before setup, from a single stream through all three. For each of the seven
+sets, map a bidirectional socket to stdin, stdout and stderr in turn.
+Move any socket or acknowledgement endpoint numbered 0, 1 or 2 above
+stderr with `F_DUPFD_CLOEXEC`, then close the old number. This keeps the
+stream action from overwriting an acknowledgement endpoint and keeps
+the helper's private writer outside the standard streams.
+
+Check the parent's open and closed streams after setup and launch. Require
+the full acknowledgement and EOF while the target is live. The target
+checks that only the mapped stream may differ from the original open and
+closed set, reads a release byte on that stream and returns its PID over
+the same socket. Match the spawned PID, collect exit 127 once and verify
+ECHILD on a second wait. This exercises one mapping at a time in the
+standalone probe. Simultaneous capture of both output streams and production
+shell integration remain open.
 
 ### Linux helper startup timeout
 
@@ -224,8 +247,8 @@ reserved again. A late byte cannot turn a timeout into a successful launch.
 
 This fixture does not cancel a child or guarantee that a timed-out helper
 will never run its target. The test controls both helpers and keeps their
-readers alive. Production deadline policy, cancellation, closed standard
-descriptors and shell integration remain open.
+readers alive. Production deadline policy, command cancellation and
+shell integration remain open.
 
 ### Cancelling a Linux helper startup wait
 

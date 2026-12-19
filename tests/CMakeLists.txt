@@ -82,6 +82,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_test(NAME LaunchHelperStartup COMMAND neurodeck_reaper_probe --startup-fixture)
     add_test(NAME LaunchHelperTimeout COMMAND neurodeck_reaper_probe --startup-timeout-fixture)
     add_test(NAME LaunchHelperCancellation COMMAND neurodeck_reaper_probe --startup-cancel-fixture)
+    foreach(closed IN ITEMS 0 1 2 01 02 12 012)
+        add_test(NAME LaunchHelperClosedStdio${closed} COMMAND neurodeck_reaper_probe --closed-stdio-fixture ${closed})
+        set_tests_properties(LaunchHelperClosedStdio${closed} PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
+    endforeach()
     add_test(NAME LaunchHelperCommands COMMAND /bin/sh
         ${CMAKE_CURRENT_SOURCE_DIR}/test_helper_commands.sh $<TARGET_FILE:neurodeck_reaper_probe>)
     add_test(NAME LaunchHelperPool COMMAND neurodeck_reaper_probe --pool-fixture)

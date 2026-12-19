@@ -24,6 +24,8 @@ constexpr char launch[] = "--exec-fixture";
 constexpr char startup[] = "--startup-fixture";
 constexpr char startup_timeout[] = "--startup-timeout-fixture";
 constexpr char startup_cancel[] = "--startup-cancel-fixture";
+constexpr char closed_stdio[] = "--closed-stdio-fixture";
+constexpr char stdio_target[] = "--stdio-target";
 constexpr char stall_before[] = "--stall-before-ack";
 constexpr char stall_after[] = "--stall-after-ack";
 constexpr char no_ack[] = "--no-ack";
@@ -50,6 +52,17 @@ struct DescriptorPair {
     void close_end(int index) {
         require(close(ends[index]) == 0, "close descriptor");
         ends[index] = -1;
+    }
+
+    // A spawn action targeting a standard stream must not clobber either end.
+    void move_above_stdio() {
+        for (int& fd : ends) {
+            if (fd > STDERR_FILENO) continue;
+            const int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            require(moved >= 0, "relocate internal descriptor");
+            require(close(fd) == 0, "release standard descriptor number");
+            fd = moved;
+        }
     }
 
     ~DescriptorPair() {
@@ -153,6 +166,7 @@ Startup read_startup(int fd, Clock::time_point deadline, int cancel_fd = -1) {
 SpawnResult spawn_helper(DescriptorPair& ack, const char* image, const char* mode, char* target,
                          int source, int destination, char* option = nullptr, char* script = nullptr) {
     require(pipe2(ack.ends, O_CLOEXEC | O_NONBLOCK) == 0, "startup pipe");
+    ack.move_above_stdio();
     auto descriptor = std::to_string(ack.ends[0]);
     char* args[] = {const_cast<char*>(image), const_cast<char*>(mode), descriptor.data(),
                     target, option, script, nullptr};
@@ -238,6 +252,50 @@ void check_startup() {
     require(capture(gate.ends[1]) == std::to_string(ready.child.pid) + "\n", "target must report spawned PID");
     require(collect(ready.child.pid) == 127, "preserve ordinary target exit 127");
     std::cout << "Spawn error, missing and malformed acknowledgements, live target EOF and exit 127 matched\n";
+}
+
+void check_stdio(std::string_view closed, int mapped = -1) {
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
+        const bool absent = fd != mapped && closed.find(static_cast<char>('0' + fd)) != std::string_view::npos;
+        const int flags = fcntl(fd, F_GETFD);
+        require(absent ? flags == -1 && errno == EBADF : flags >= 0, "unexpected standard descriptor state");
+    }
+}
+
+int run_stdio_target(const char* closed, int stream) {
+    check_stdio(closed, stream);
+    char byte = 0;
+    require(read(stream, &byte, 1) == 1 && byte == 'x', "target gate input");
+    const auto reply = std::to_string(getpid());
+    require(write(stream, reply.data(), reply.size()) == static_cast<ssize_t>(reply.size()), "target gate reply");
+    return 127;
+}
+
+void check_closed_stdio(char* closed) {
+    // Each CTest case owns a separate process. Close before allocating either channel.
+    for (char digit : std::string_view(closed)) {
+        require(digit >= '0' && digit <= '2' && close(digit - '0') == 0, "close standard descriptor");
+    }
+    for (int stream = STDIN_FILENO; stream <= STDERR_FILENO; ++stream) {
+        DescriptorPair gate;
+        require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate.ends) == 0, "stdio gate");
+        gate.move_above_stdio();
+        check_stdio(closed);
+        // The first digit names the mapped stream, the remaining digits the parent's closed set.
+        auto layout = std::to_string(stream) + closed;
+        const auto result = launch_helper(self, launch, const_cast<char*>(self), gate.ends[0], stream,
+                                          const_cast<char*>(stdio_target), layout.data());
+        gate.close_end(0);
+        check_stdio(closed);
+        require(result.startup == Startup::ready, "closed stdio acknowledgement");
+        const pid_t pid = result.child.pid;
+        require(waitpid(pid, nullptr, WNOHANG) == 0, "target live at startup EOF");
+        require(write(gate.ends[1], "x", 1) == 1, "release stdio target");
+        require(capture(gate.ends[1]) == std::to_string(pid), "stdio target PID");
+        require(collect(pid) == 127, "stdio target status");
+        require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "stdio target already collected");
+    }
+    check_stdio(closed);
 }
 
 void check_launch(char* target, int stream, int expected_status, const std::string& expected_output) {
@@ -701,6 +759,14 @@ int main(int argc, char** argv) {
         check_cancel_priority();
         check_stalled_startup(Startup::cancelled);
         return EXIT_SUCCESS;
+    }
+    if (argc == 3 && std::strcmp(argv[1], closed_stdio) == 0) {
+        check_closed_stdio(argv[2]);
+        return EXIT_SUCCESS;
+    }
+    if (argc == 3 && std::strcmp(argv[1], stdio_target) == 0) {
+        require(argv[2][0] >= '0' && argv[2][0] <= '2', "invalid mapped stream");
+        return run_stdio_target(argv[2] + 1, argv[2][0] - '0');
     }
     if (argc == 2 && std::strcmp(argv[1], startup) == 0) {
         check_startup();
