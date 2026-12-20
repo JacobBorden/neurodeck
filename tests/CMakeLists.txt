@@ -82,6 +82,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_test(NAME LaunchHelperStartup COMMAND neurodeck_reaper_probe --startup-fixture)
     add_test(NAME LaunchHelperTimeout COMMAND neurodeck_reaper_probe --startup-timeout-fixture)
     add_test(NAME LaunchHelperCancellation COMMAND neurodeck_reaper_probe --startup-cancel-fixture)
+    add_test(NAME LaunchHelperDualCapture COMMAND neurodeck_reaper_probe --dual-capture-fixture)
     foreach(closed IN ITEMS 0 1 2 01 02 12 012)
         add_test(NAME LaunchHelperClosedStdio${closed} COMMAND neurodeck_reaper_probe --closed-stdio-fixture ${closed})
         set_tests_properties(LaunchHelperClosedStdio${closed} PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
@@ -92,7 +93,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_test(NAME LaunchHelperWaitErrors COMMAND neurodeck_reaper_probe --wait-errors-fixture)
     add_test(NAME LaunchHelperShutdown COMMAND neurodeck_reaper_probe --shutdown-fixture)
     set_tests_properties(LaunchHelperStartup LaunchHelperTimeout LaunchHelperCancellation LaunchHelperCommands
-        LaunchHelperPool LaunchHelperWaitErrors LaunchHelperShutdown PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
+        LaunchHelperDualCapture LaunchHelperPool LaunchHelperWaitErrors LaunchHelperShutdown PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
 
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
     target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl)

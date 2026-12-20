@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -25,6 +27,8 @@ constexpr char startup[] = "--startup-fixture";
 constexpr char startup_timeout[] = "--startup-timeout-fixture";
 constexpr char startup_cancel[] = "--startup-cancel-fixture";
 constexpr char closed_stdio[] = "--closed-stdio-fixture";
+constexpr char dual_capture[] = "--dual-capture-fixture";
+constexpr char dual_target[] = "--dual-target";
 constexpr char stdio_target[] = "--stdio-target";
 constexpr char stall_before[] = "--stall-before-ack";
 constexpr char stall_after[] = "--stall-after-ack";
@@ -77,11 +81,18 @@ struct SpawnResult {
     int error;
 };
 
-SpawnResult spawn_image(const char* image, char* const args[], int source, int destination,
+struct Mapping {
+    int source;
+    int destination;
+};
+
+SpawnResult spawn_image(const char* image, char* const args[], std::initializer_list<Mapping> streams,
                         const DescriptorPair* ack = nullptr) {
     posix_spawn_file_actions_t actions;
     require(posix_spawn_file_actions_init(&actions) == 0, "file actions init");
-    require(posix_spawn_file_actions_adddup2(&actions, source, destination) == 0, "dup2 action");
+    for (const auto& stream : streams) {
+        require(posix_spawn_file_actions_adddup2(&actions, stream.source, stream.destination) == 0, "dup2 action");
+    }
     if (ack) {
         // Reuse the pipe's read descriptor in the helper. The original
         // writer stays close-on-exec and no ambient descriptor is replaced.
@@ -94,7 +105,7 @@ SpawnResult spawn_image(const char* image, char* const args[], int source, int d
 }
 
 pid_t spawn_with_stream(char* const args[], int source, int destination) {
-    const auto child = spawn_image(self, args, source, destination);
+    const auto child = spawn_image(self, args, {{source, destination}});
     require(child.error == 0 && child.pid > 0, "spawn fixture");
     return child.pid;
 }
@@ -164,21 +175,21 @@ Startup read_startup(int fd, Clock::time_point deadline, int cancel_fd = -1) {
 }
 
 SpawnResult spawn_helper(DescriptorPair& ack, const char* image, const char* mode, char* target,
-                         int source, int destination, char* option = nullptr, char* script = nullptr) {
+                         std::initializer_list<Mapping> streams, char* option = nullptr, char* script = nullptr) {
     require(pipe2(ack.ends, O_CLOEXEC | O_NONBLOCK) == 0, "startup pipe");
     ack.move_above_stdio();
     auto descriptor = std::to_string(ack.ends[0]);
     char* args[] = {const_cast<char*>(image), const_cast<char*>(mode), descriptor.data(),
                     target, option, script, nullptr};
-    const auto child = spawn_image(image, args, source, destination, &ack);
+    const auto child = spawn_image(image, args, streams, &ack);
     ack.close_end(1);
     return child;
 }
 
-LaunchResult launch_helper(const char* image, const char* mode, char* target, int source,
-                           int destination, char* option = nullptr, char* script = nullptr) {
+LaunchResult launch_helper(const char* image, const char* mode, char* target,
+                           std::initializer_list<Mapping> streams, char* option = nullptr, char* script = nullptr) {
     DescriptorPair ack;
-    const auto child = spawn_helper(ack, image, mode, target, source, destination, option, script);
+    const auto child = spawn_helper(ack, image, mode, target, streams, option, script);
     if (child.error) return {child, Startup::spawn_error};
     require(child.pid > 0, "spawned helper PID");
     return {child, read_startup(ack.ends[0], Clock::now() + std::chrono::seconds(3))};
@@ -225,7 +236,7 @@ void check_startup() {
     char option[] = "-c";
     char script[] = "read -r line && [ \"$line\" = go ] && echo \"$$\" >&0 && exit 127";
 
-    const auto failed = launch_helper("/proc/self/neurodeck-missing", launch, shell, gate.ends[0], STDIN_FILENO);
+    const auto failed = launch_helper("/proc/self/neurodeck-missing", launch, shell, {{gate.ends[0], STDIN_FILENO}});
     if (failed.child.error) {
         require(failed.startup == Startup::spawn_error && failed.child.error == ENOENT &&
                     failed.child.pid == -1, "missing helper must preserve spawn error");
@@ -236,7 +247,7 @@ void check_startup() {
     }
 
     const auto check_failure = [&](const char* mode, Startup expected) {
-        const auto result = launch_helper(self, mode, shell, gate.ends[0], STDIN_FILENO);
+        const auto result = launch_helper(self, mode, shell, {{gate.ends[0], STDIN_FILENO}});
         require(result.child.pid > 0 && collect(result.child.pid) == 127, "helper setup exit");
         require(result.startup == expected, "incorrect startup failure classification");
     };
@@ -244,7 +255,7 @@ void check_startup() {
     check_failure(wrong_ack, Startup::malformed);
     check_failure(extra_ack, Startup::malformed);
 
-    const auto ready = launch_helper(self, launch, shell, gate.ends[0], STDIN_FILENO, option, script);
+    const auto ready = launch_helper(self, launch, shell, {{gate.ends[0], STDIN_FILENO}}, option, script);
     gate.close_end(0);
     require(ready.startup == Startup::ready, "expected helper acknowledgement");
     require(waitpid(ready.child.pid, nullptr, WNOHANG) == 0, "target must remain live after startup EOF");
@@ -271,6 +282,57 @@ int run_stdio_target(const char* closed, int stream) {
     return 127;
 }
 
+std::string payload(int fd, pid_t pid, char marker) {
+    const int capacity = fcntl(fd, F_GETPIPE_SZ);
+    require(capacity > 0, "capture pipe capacity");
+    return std::to_string(pid) + '\0' + std::string(static_cast<std::size_t>(capacity), marker) + '\n';
+}
+
+void write_payload(int fd, char marker) {
+    const auto bytes = payload(fd, getpid(), marker);
+    std::string_view remaining(bytes);
+    while (!remaining.empty()) {
+        const ssize_t sent = write(fd, remaining.data(), remaining.size());
+        if (sent == -1 && errno == EINTR) continue;
+        require(sent > 0, "write dual capture payload");
+        remaining.remove_prefix(static_cast<std::size_t>(sent));
+    }
+}
+
+void check_dual_capture(char* closed) {
+    DescriptorPair out, err;
+    for (auto* channel : {&out, &err}) {
+        require(pipe2(channel->ends, O_CLOEXEC) == 0, "dual capture pipe");
+        channel->move_above_stdio();
+    }
+    check_stdio(closed);
+    const auto result = launch_helper(self, launch, const_cast<char*>(self),
+                                      {{out.ends[1], STDOUT_FILENO}, {err.ends[1], STDERR_FILENO}},
+                                      const_cast<char*>(dual_target), closed);
+    out.close_end(1);
+    err.close_end(1);
+    const pid_t pid = result.child.pid;
+    require(pid > 0, "spawn dual capture helper");
+    // The first payload exceeds pipe capacity. Drain both streams even on
+    // acknowledgement failure so the target can finish before any assertion.
+    siginfo_t info{};
+    int observed;
+    do {
+        observed = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (observed == -1 && errno == EINTR);
+    auto error_reader = std::async(std::launch::async, capture, err.ends[0]);
+    const auto output = capture(out.ends[0]);
+    const auto errors = error_reader.get();
+    const int status = collect(pid);
+    check_stdio(closed);
+    require(result.startup == Startup::ready && observed == 0 && info.si_pid == 0,
+            "live dual capture target at startup EOF");
+    require(output == payload(out.ends[0], pid, 'O'), "stdout payload mismatch");
+    require(errors == payload(err.ends[0], pid, 'E'), "stderr payload mismatch");
+    require(status == 23, "dual capture exit status");
+    require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "dual capture target already collected");
+}
+
 void check_closed_stdio(char* closed) {
     // Each CTest case owns a separate process. Close before allocating either channel.
     for (char digit : std::string_view(closed)) {
@@ -283,7 +345,7 @@ void check_closed_stdio(char* closed) {
         check_stdio(closed);
         // The first digit names the mapped stream, the remaining digits the parent's closed set.
         auto layout = std::to_string(stream) + closed;
-        const auto result = launch_helper(self, launch, const_cast<char*>(self), gate.ends[0], stream,
+        const auto result = launch_helper(self, launch, const_cast<char*>(self), {{gate.ends[0], stream}},
                                           const_cast<char*>(stdio_target), layout.data());
         gate.close_end(0);
         const pid_t pid = result.child.pid;
@@ -305,13 +367,14 @@ void check_closed_stdio(char* closed) {
         require(status == 127, "stdio target status");
         require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "stdio target already collected");
     }
+    check_dual_capture(closed);
     check_stdio(closed);
 }
 
 void check_launch(char* target, int stream, int expected_status, const std::string& expected_output) {
     int output[2];
     require(pipe2(output, O_CLOEXEC) == 0, "capture pipe");
-    const auto result = launch_helper(self, launch, target, output[1], stream);
+    const auto result = launch_helper(self, launch, target, {{output[1], stream}});
     require(result.startup == Startup::ready, "later launch helper startup");
     close(output[1]);
     const std::string observed = capture(output[0]);
@@ -509,7 +572,7 @@ void check_stalled_startup(Startup expected) {
         ++fixture.setups;
         require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, helper.gate.ends) == 0, "startup gate");
         char target[] = "/bin/false";
-        const auto child = spawn_helper(helper.ack, self, mode, target, helper.gate.ends[0], STDIN_FILENO);
+        const auto child = spawn_helper(helper.ack, self, mode, target, {{helper.gate.ends[0], STDIN_FILENO}});
         require(child.error == 0 && child.pid > 0, "spawn stalled helper");
         ++fixture.spawns;
         helper.spawned = child.pid;
@@ -769,6 +832,19 @@ int main(int argc, char** argv) {
         check_cancel_priority();
         check_stalled_startup(Startup::cancelled);
         return EXIT_SUCCESS;
+    }
+    if (argc == 2 && std::strcmp(argv[1], dual_capture) == 0) {
+        char open_streams[] = "";
+        check_dual_capture(open_streams);
+        check_stdio(open_streams);
+        return EXIT_SUCCESS;
+    }
+    if (argc == 3 && std::strcmp(argv[1], dual_target) == 0) {
+        check_stdio(std::strchr(argv[2], '0') ? "0" : "");
+        // Keep both writers open until exit. Either serial read order would block.
+        write_payload(STDERR_FILENO, 'E');
+        write_payload(STDOUT_FILENO, 'O');
+        return 23;
     }
     if (argc == 3 && std::strcmp(argv[1], closed_stdio) == 0) {
         check_closed_stdio(argv[2]);

@@ -221,9 +221,30 @@ the same socket. Match the spawned PID, collect exit 127 once and verify
 ECHILD on a second wait. On a failed acknowledgement with a child PID,
 shut down the socket's write side and collect the child before failing
 the test. A target that inherited both socket ends could otherwise wait
-indefinitely for input. This exercises one mapping at a time in the
-standalone probe. Simultaneous capture of both output streams and production
-shell integration remain open.
+indefinitely for input.
+
+### Linux helper startup with simultaneous stdout and stderr capture
+
+    ctest --test-dir build -R '^LaunchHelper(DualCapture|ClosedStdio)' --output-on-failure
+    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" --dual-capture-fixture
+
+Run once with all streams open and once after each closed-stream case.
+Map two distinct close-on-exec pipes to stdout and stderr in the same
+spawn. Relocate both ends of each pipe above stderr before adding actions.
+The parent's open and closed set must survive setup, capture and cleanup.
+The target must retain the original stdin state.
+
+The target writes stderr first, then stdout, keeping both open until exit.
+Each payload contains its PID, a NUL, one pipe capacity of stream-specific
+bytes (measured with `F_GETPIPE_SZ`) and a newline. Reading either stream to
+EOF before starting the other would deadlock. After the acknowledgement
+wait, observe the child without consuming its status. Drain both pipes
+concurrently through EOF and collect the exact PID even if startup failed.
+Require a live target at acknowledgement EOF, both exact binary payloads,
+exit 23 and ECHILD on a second wait. No ordering across streams is implied.
+
+This tests the standalone helper's mappings. The probe uses two readers.
+The installed shell still uses its own fork path and single poll loop.
 
 ### Linux helper startup timeout
 
