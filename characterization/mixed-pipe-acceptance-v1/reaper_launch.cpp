@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -299,38 +300,61 @@ void write_payload(int fd, char marker) {
     }
 }
 
-void check_dual_capture(char* closed) {
+struct CommandResult {
+    pid_t pid;
+    int status;
+    bool acknowledged;
+    bool live_at_ack;
+    std::string output;
+    std::string errors;
+};
+
+struct CapturePipes {
     DescriptorPair out, err;
-    for (auto* channel : {&out, &err}) {
-        require(pipe2(channel->ends, O_CLOEXEC) == 0, "dual capture pipe");
-        channel->move_above_stdio();
+
+    CapturePipes() {
+        for (auto* channel : {&out, &err}) {
+            require(pipe2(channel->ends, O_CLOEXEC) == 0, "dual capture pipe");
+            channel->move_above_stdio();
+        }
     }
+
+    CommandResult run(char* target, char* option = nullptr, char* argument = nullptr) {
+        const auto result = launch_helper(self, launch, target,
+                                          {{out.ends[1], STDOUT_FILENO}, {err.ends[1], STDERR_FILENO}},
+                                          option, argument);
+        out.close_end(1);
+        err.close_end(1);
+        const pid_t pid = result.child.pid;
+        require(pid > 0, "spawn dual capture helper");
+
+        // A short command may already have exited. Observe without consuming
+        // its status, then drain both pipes even if acknowledgement failed.
+        siginfo_t info{};
+        int observed;
+        do {
+            observed = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        } while (observed == -1 && errno == EINTR);
+        auto error_reader = std::async(std::launch::async, capture, err.ends[0]);
+        auto output = capture(out.ends[0]);
+        auto errors = error_reader.get();
+        const int status = collect(pid);
+        require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "capture target already collected");
+        require(observed == 0, "observe command at startup");
+        return {pid, status, result.startup == Startup::ready, info.si_pid == 0,
+                std::move(output), std::move(errors)};
+    }
+};
+
+void check_dual_capture(char* closed) {
+    CapturePipes pipes;
     check_stdio(closed);
-    const auto result = launch_helper(self, launch, const_cast<char*>(self),
-                                      {{out.ends[1], STDOUT_FILENO}, {err.ends[1], STDERR_FILENO}},
-                                      const_cast<char*>(dual_target), closed);
-    out.close_end(1);
-    err.close_end(1);
-    const pid_t pid = result.child.pid;
-    require(pid > 0, "spawn dual capture helper");
-    // The first payload exceeds pipe capacity. Drain both streams even on
-    // acknowledgement failure so the target can finish before any assertion.
-    siginfo_t info{};
-    int observed;
-    do {
-        observed = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
-    } while (observed == -1 && errno == EINTR);
-    auto error_reader = std::async(std::launch::async, capture, err.ends[0]);
-    const auto output = capture(out.ends[0]);
-    const auto errors = error_reader.get();
-    const int status = collect(pid);
+    const auto result = pipes.run(const_cast<char*>(self), const_cast<char*>(dual_target), closed);
     check_stdio(closed);
-    require(result.startup == Startup::ready && observed == 0 && info.si_pid == 0,
-            "live dual capture target at startup EOF");
-    require(output == payload(out.ends[0], pid, 'O'), "stdout payload mismatch");
-    require(errors == payload(err.ends[0], pid, 'E'), "stderr payload mismatch");
-    require(status == 23, "dual capture exit status");
-    require(waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "dual capture target already collected");
+    require(result.acknowledged && result.live_at_ack, "live dual capture target at startup EOF");
+    require(result.output == payload(pipes.out.ends[0], result.pid, 'O'), "stdout payload mismatch");
+    require(result.errors == payload(pipes.err.ends[0], result.pid, 'E'), "stderr payload mismatch");
+    require(result.status == 23, "dual capture exit status");
 }
 
 void check_closed_stdio(char* closed) {
@@ -369,18 +393,6 @@ void check_closed_stdio(char* closed) {
     }
     check_dual_capture(closed);
     check_stdio(closed);
-}
-
-void check_launch(char* target, int stream, int expected_status, const std::string& expected_output) {
-    int output[2];
-    require(pipe2(output, O_CLOEXEC) == 0, "capture pipe");
-    const auto result = launch_helper(self, launch, target, {{output[1], stream}});
-    require(result.startup == Startup::ready, "later launch helper startup");
-    close(output[1]);
-    const std::string observed = capture(output[0]);
-    close(output[0]);
-    require(collect(result.child.pid) == expected_status, "later launch exit status");
-    require(observed == expected_output, "later launch output");
 }
 
 enum class SlotState { free, reserved, pending, terminal, pending_at_exit };
@@ -887,13 +899,21 @@ int main(int argc, char** argv) {
 
     const std::string missing = "Failed to execute command '" + std::string(argv[1]) +
         "': " + std::strerror(ENOENT) + "\n";
-    check_launch(argv[1], STDERR_FILENO, EXIT_FAILURE, missing);
-    check_launch(argv[2], STDOUT_FILENO, 23, "shell fallback\n");
+    // Each temporary closes both readers before the next launch or gate release.
+    const auto failed = CapturePipes{}.run(argv[1]);
+    const auto fallback = CapturePipes{}.run(argv[2]);
 
     require(write(gate[1], "x", 1) == 1, "release earlier child");
     close(gate[1]);
     reaper.join();
     require(WIFEXITED(earlier_status) && WEXITSTATUS(earlier_status) == 19, "earlier exit status");
     require(waitpid(earlier, nullptr, WNOHANG) == -1 && errno == ECHILD, "earlier child was reaped");
+    require(failed.acknowledged && fallback.acknowledged, "command helper startup");
+    require(failed.status == EXIT_FAILURE, "missing command exit status");
+    require(failed.output.empty(), "missing command wrote to stdout");
+    require(failed.errors == missing, "missing command diagnostic");
+    require(fallback.status == 23, "fallback exit status");
+    require(fallback.output == "shell fallback\n", "fallback stdout");
+    require(fallback.errors == "fallback pid=" + std::to_string(fallback.pid) + "\n", "fallback stderr PID");
     std::cout << "Later ENOENT diagnostic, ENOEXEC fallback, and idle exact-PID reap matched\n";
 }

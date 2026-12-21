@@ -153,15 +153,29 @@ Run with a blocked stdin pipe and a PTY, with Lua present and absent where
 supported. Use a separate supervisor to clean up fixture children.
 
 The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
-It checks the exact ENOENT bytes and EXIT_FAILURE, ENOEXEC shell fallback,
-and an earlier gated child reaped by a worker with no subsequent launch.
+Run the Linux CTest case with the following command.
+
+    ctest --test-dir build -R '^LaunchHelperCommands$' --output-on-failure
+
+While the worker watches an earlier gated child, launch both commands with
+separate stdout and stderr pipes. The absent path must produce empty stdout,
+the full ENOENT diagnostic on stderr and EXIT_FAILURE. The executable text
+must fall back to the shell, print `shell fallback\n` on stdout and
+`fallback pid=<spawned PID>\n` on stderr, then exit 23. Both cases require
+the helper acknowledgement. Either command may have exited by the time
+the parent sees EOF on the acknowledgement pipe.
+
+For each command, drain both streams concurrently through EOF, collect the
+exact PID and verify ECHILD on a second wait. Close the readers before
+continuing. Release the earlier child only after both launches and require
+the worker to collect its exit 19 without further input.
 The timeout and cancellation fixtures exercise startup and record ownership together.
 Integration with the production shell still requires testing.
 From the task worktree, using a private scratch directory
 and an executable shebang-free fixture:
 
     scratch=$(mktemp -d)
-    printf '%s\n' 'printf "shell fallback\n"' 'exit 23' > "$scratch/plain"
+    printf '%s\n' 'printf "shell fallback\n"' 'printf "fallback pid=%s\n" "$$" >&2' 'exit 23' > "$scratch/plain"
     chmod 700 "$scratch/plain"
     g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic-errors -pthread \
         characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp -o "$scratch/probe"
