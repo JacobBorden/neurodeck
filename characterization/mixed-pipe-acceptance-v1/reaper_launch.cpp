@@ -875,7 +875,10 @@ int main(int argc, char** argv) {
                       std::strcmp(argv[1], wrong_ack) == 0 || std::strcmp(argv[1], extra_ack) == 0)) {
         return run_helper(argv);
     }
-    require(argc == 3, "supply an absent absolute path and executable shebang-free text file");
+    const bool search = argc == 4 && std::strcmp(argv[1], "--path-fixture") == 0;
+    require(search || argc == 3, "supply missing and plain paths or --path-fixture denied hit");
+    char* rejected = search ? argv[2] : argv[1];
+    char* accepted = search ? argv[3] : argv[2];
 
     int gate[2];
     require(pipe2(gate, O_CLOEXEC) == 0, "gate pipe");
@@ -897,23 +900,31 @@ int main(int argc, char** argv) {
     });
     while (!observed_live.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-    const std::string missing = "Failed to execute command '" + std::string(argv[1]) +
-        "': " + std::strerror(ENOENT) + "\n";
+    const std::string diagnostic = "Failed to execute command '" + std::string(rejected) +
+        "': " + std::strerror(search ? EACCES : ENOENT) + "\n";
     // Each temporary closes both readers before the next launch or gate release.
-    const auto failed = CapturePipes{}.run(argv[1]);
-    const auto fallback = CapturePipes{}.run(argv[2]);
+    const auto failed = CapturePipes{}.run(rejected);
+    char argument[] = "two words";
+    const auto success = CapturePipes{}.run(accepted, search ? argument : nullptr);
 
     require(write(gate[1], "x", 1) == 1, "release earlier child");
     close(gate[1]);
     reaper.join();
     require(WIFEXITED(earlier_status) && WEXITSTATUS(earlier_status) == 19, "earlier exit status");
     require(waitpid(earlier, nullptr, WNOHANG) == -1 && errno == ECHILD, "earlier child was reaped");
-    require(failed.acknowledged && fallback.acknowledged, "command helper startup");
-    require(failed.status == EXIT_FAILURE, "missing command exit status");
-    require(failed.output.empty(), "missing command wrote to stdout");
-    require(failed.errors == missing, "missing command diagnostic");
-    require(fallback.status == 23, "fallback exit status");
-    require(fallback.output == "shell fallback\n", "fallback stdout");
-    require(fallback.errors == "fallback pid=" + std::to_string(fallback.pid) + "\n", "fallback stderr PID");
-    std::cout << "Later ENOENT diagnostic, ENOEXEC fallback, and idle exact-PID reap matched\n";
+    require(failed.acknowledged && success.acknowledged, "command helper startup");
+    require(failed.status == EXIT_FAILURE, "rejected command exit status");
+    require(failed.output.empty(), "rejected command wrote to stdout");
+    require(failed.errors == diagnostic, "rejected command diagnostic");
+    if (search) {
+        require(success.status == 29, "PATH hit exit status");
+        require(success.output == "argc=1 arg=two words\n", "PATH hit arguments");
+        require(success.errors == "hit pid=" + std::to_string(success.pid) + "\n", "PATH hit stderr PID");
+        std::cout << "PATH denial, later executable and idle exact-PID reap matched\n";
+    } else {
+        require(success.status == 23, "fallback exit status");
+        require(success.output == "shell fallback\n", "fallback stdout");
+        require(success.errors == "fallback pid=" + std::to_string(success.pid) + "\n", "fallback stderr PID");
+        std::cout << "Later ENOENT diagnostic, ENOEXEC fallback, and idle exact-PID reap matched\n";
+    }
 }

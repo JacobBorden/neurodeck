@@ -89,10 +89,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     endforeach()
     add_test(NAME LaunchHelperCommands COMMAND /bin/sh
         ${CMAKE_CURRENT_SOURCE_DIR}/test_helper_commands.sh $<TARGET_FILE:neurodeck_reaper_probe>)
+    add_test(NAME LaunchHelperPath COMMAND /bin/sh
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_helper_path.sh $<TARGET_FILE:neurodeck_reaper_probe>)
     add_test(NAME LaunchHelperPool COMMAND neurodeck_reaper_probe --pool-fixture)
     add_test(NAME LaunchHelperWaitErrors COMMAND neurodeck_reaper_probe --wait-errors-fixture)
     add_test(NAME LaunchHelperShutdown COMMAND neurodeck_reaper_probe --shutdown-fixture)
-    set_tests_properties(LaunchHelperStartup LaunchHelperTimeout LaunchHelperCancellation LaunchHelperCommands
+    set_tests_properties(LaunchHelperStartup LaunchHelperTimeout LaunchHelperCancellation LaunchHelperCommands LaunchHelperPath
         LaunchHelperDualCapture LaunchHelperPool LaunchHelperWaitErrors LaunchHelperShutdown PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
 
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)

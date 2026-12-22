@@ -153,17 +153,29 @@ Run with a blocked stdin pipe and a PTY, with Lua present and absent where
 supported. Use a separate supervisor to clean up fixture children.
 
 The standalone reaper_launch.cpp probe exercises the Linux launch primitive.
-Run the Linux CTest case with the following command.
+Run the Linux command cases with the following command.
 
-    ctest --test-dir build -R '^LaunchHelperCommands$' --output-on-failure
+    ctest --test-dir build -R '^LaunchHelper(Commands|Path)$' --output-on-failure
 
-While the worker watches an earlier gated child, launch both commands with
-separate stdout and stderr pipes. The absent path must produce empty stdout,
+Each case starts a worker watching an earlier gated child, then runs two
+commands with separate stdout and stderr pipes.
+
+`LaunchHelperCommands` uses absolute paths. The absent path must produce empty stdout,
 the full ENOENT diagnostic on stderr and EXIT_FAILURE. The executable text
 must fall back to the shell, print `shell fallback\n` on stdout and
-`fallback pid=<spawned PID>\n` on stderr, then exit 23. Both cases require
-the helper acknowledgement. Either command may have exited by the time
-the parent sees EOF on the acknowledgement pipe.
+`fallback pid=<spawned PID>\n` on stderr, then exit 23.
+
+`LaunchHelperPath` uses two private PATH directories. Both command names
+match non-executable files in the first. For `denied`, the second directory
+has no match. Require empty stdout, the exact EACCES diagnostic naming
+`denied` on stderr and EXIT_FAILURE, even though the final lookup failed
+with ENOENT. For `hit`, search must continue to the second directory.
+Its script must see `two words` as one argument, print
+`argc=1 arg=two words\n` on stdout and `hit pid=<spawned PID>\n` on stderr,
+then exit 29.
+
+All four launches require the helper acknowledgement. A command may have
+exited by the time the parent sees EOF on the acknowledgement pipe.
 
 For each command, drain both streams concurrently through EOF, collect the
 exact PID and verify ECHILD on a second wait. Close the readers before
@@ -172,14 +184,13 @@ the worker to collect its exit 19 without further input.
 The timeout and cancellation fixtures exercise startup and record ownership together.
 Integration with the production shell still requires testing.
 From the task worktree, using a private scratch directory
-and an executable shebang-free fixture:
+and the two fixture scripts:
 
     scratch=$(mktemp -d)
-    printf '%s\n' 'printf "shell fallback\n"' 'printf "fallback pid=%s\n" "$$" >&2' 'exit 23' > "$scratch/plain"
-    chmod 700 "$scratch/plain"
     g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic-errors -pthread \
         characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp -o "$scratch/probe"
-    LC_ALL=C timeout --kill-after=2s 10s "$scratch/probe" "$scratch/missing" "$scratch/plain"
+    LC_ALL=C timeout --kill-after=2s 10s /bin/sh tests/test_helper_commands.sh "$scratch/probe"
+    LC_ALL=C timeout --kill-after=2s 10s /bin/sh tests/test_helper_path.sh "$scratch/probe"
 
 Start the probe with Linux procfs and open standard descriptors. The
 closed-stream cases close selected descriptors themselves. The probe
