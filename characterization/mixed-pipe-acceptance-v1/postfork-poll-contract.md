@@ -466,6 +466,13 @@ The installed shell never links the wrapper. The command tests also inject
 throwing diagnostics, exercise refusal and reuse, and verify that repeated
 shutdown never revisits a retired PID.
 
+The session ownership test leaves a separate direct child waitable with
+status 41. It observes that exit with `waitid` and `WNOWAIT` before running
+two commands. Each foreground wait reports EIO and its diagnostic throws.
+Normal collection handles the first command and shutdown handles the
+second. Each pass must collect only its own PID with status 7. The original
+owner then waits for the separate PID and receives status 41.
+
 This synchronous checkpoint cannot collect children while input is idle.
 It does not install the proposed worker or change fork and exec. The
 command tests catch sink exceptions outside the production loop. Recovery

@@ -250,6 +250,14 @@ TEST(ExecLaunchTest, ClosesBothPipesWhenForkFails) {
 
 namespace {
 
+pid_t waitForFixture(pid_t pid, int* status) {
+    pid_t result;
+    do {
+        result = __real_waitpid(pid, status, 0);
+    } while (result == -1 && errno == EINTR);
+    return result;
+}
+
 void expectWaitFailure(int error, int expected_calls, const std::string& diagnostic) {
     WaitFailure failure{error};
     Neurodeck::ExecCommand command;
@@ -269,10 +277,7 @@ void expectWaitFailure(int error, int expected_calls, const std::string& diagnos
     EXPECT_EQ(failure.reaped, failure.child);
 
     // If the retry regresses, reap the finite fixture here and fail the test.
-    pid_t remaining;
-    do {
-        remaining = __real_waitpid(failure.child, nullptr, 0);
-    } while (remaining == -1 && errno == EINTR);
+    const auto remaining = waitForFixture(failure.child, nullptr);
     const int wait_error = errno;
     EXPECT_EQ(remaining, -1);
     EXPECT_EQ(wait_error, ECHILD);
@@ -417,6 +422,62 @@ void failReport(Neurodeck::SessionExecCommand& command, WaitFailure& wait) {
 using Outcome = Neurodeck::ExecSession::Outcome;
 
 } // namespace
+
+TEST(ExecSessionTest, LeavesUnrelatedChildWaitableThroughCollectionAndShutdown) {
+    const pid_t unrelated = fork();
+    if (unrelated == 0) _exit(41);
+    ASSERT_GT(unrelated, 0);
+
+    // Make a competing exit available before any session wait, without
+    // consuming it. Keep assertions nonfatal until the owner has waited.
+    siginfo_t info{};
+    int observed;
+    do {
+        observed = waitid(P_PID, static_cast<id_t>(unrelated), &info, WEXITED | WNOWAIT);
+    } while (observed == -1 && errno == EINTR);
+    EXPECT_EQ(observed, 0);
+    EXPECT_EQ(info.si_pid, unrelated);
+    EXPECT_EQ(info.si_code, CLD_EXITED);
+    EXPECT_EQ(info.si_status, 41);
+
+    Neurodeck::ExecSession session;
+    Neurodeck::SessionExecCommand command(session);
+    for (const bool closing : {false, true}) {
+        SCOPED_TRACE(closing ? "shutdown" : "collect");
+        WaitFailure deferred{EIO};
+        failReport(command, deferred);
+        EXPECT_EQ(deferred.calls, 1);
+        EXPECT_GT(deferred.child, 0);
+        EXPECT_NE(deferred.child, unrelated);
+
+        WaitFailure scan{0};
+        {
+            InjectWaitFailure observe(scan);
+            const auto results = closing ? session.shutdown() : session.collect();
+            EXPECT_EQ(results[0].pid, deferred.child);
+            EXPECT_EQ(results[0].outcome, Outcome::reaped);
+            EXPECT_TRUE(WIFEXITED(results[0].status));
+            EXPECT_EQ(WEXITSTATUS(results[0].status), 7);
+            EXPECT_EQ(results[1].outcome, Outcome::none);
+        }
+        EXPECT_EQ(scan.calls, 1);
+        EXPECT_EQ(scan.child, deferred.child);
+        EXPECT_EQ(scan.reaped, deferred.child);
+        if (deferred.child > 0) {
+            // Also clean up the finite command if a scan missed its PID.
+            const auto remaining = waitForFixture(deferred.child, nullptr);
+            const int error = errno;
+            EXPECT_EQ(remaining, -1);
+            EXPECT_EQ(error, ECHILD);
+        }
+    }
+
+    int status = 0;
+    const auto waited = waitForFixture(unrelated, &status);
+    ASSERT_EQ(waited, unrelated);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 41);
+}
 
 TEST(ExecSessionTest, ThrowAfterReapOrOwnershipLossNeverRetriesRetiredPid) {
     Neurodeck::ExecSession session;
