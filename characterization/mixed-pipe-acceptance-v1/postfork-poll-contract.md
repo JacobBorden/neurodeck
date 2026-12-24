@@ -157,8 +157,12 @@ Run the Linux command cases with the following command.
 
     ctest --test-dir build -R '^LaunchHelper(Commands|Path)$' --output-on-failure
 
-Each case starts a worker watching an earlier gated child, then runs two
-commands with separate stdout and stderr pipes.
+Each case holds an earlier child at a gate and starts an unrelated direct
+child that exits with status 41. Before the worker starts, the parent uses
+`waitid(P_PID, ..., WEXITED | WNOWAIT)` to verify that exact PID and exit
+without consuming it. A wait for any child could steal this status even on
+the first scan. Once the worker observes the gated child alive, the parent
+runs two commands with separate stdout and stderr pipes.
 
 `LaunchHelperCommands` uses absolute paths. The absent path must produce empty stdout,
 the full ENOENT diagnostic on stderr and EXIT_FAILURE. The executable text
@@ -180,7 +184,8 @@ exited by the time the parent sees EOF on the acknowledgement pipe.
 For each command, drain both streams concurrently through EOF, collect the
 exact PID and verify ECHILD on a second wait. Close the readers before
 continuing. Release the earlier child only after both launches and require
-the worker to collect its exit 19 without further input.
+the worker to collect its exit 19 without further input. After joining the
+worker, the original owner must still collect the unrelated PID and exit 41.
 The timeout and cancellation fixtures exercise startup and record ownership together.
 Integration with the production shell still requires testing.
 From the task worktree, using a private scratch directory

@@ -22,6 +22,7 @@
 
 namespace {
 constexpr char self[] = "/proc/self/exe";
+constexpr char sibling[] = "--sibling-fixture";
 constexpr char gated[] = "--gated-fixture";
 constexpr char launch[] = "--exec-fixture";
 constexpr char startup[] = "--startup-fixture";
@@ -135,6 +136,21 @@ int collect_status(pid_t pid) {
 
 int collect(pid_t pid) {
     return WEXITSTATUS(collect_status(pid));
+}
+
+// Leave a real exit available to catch a wait-any call even on the first scan.
+pid_t waitable_sibling() {
+    char* args[] = {const_cast<char*>(self), const_cast<char*>(sibling), nullptr};
+    const auto child = spawn_image(self, args, {});
+    require(child.error == 0 && child.pid > 0, "spawn unrelated child");
+    siginfo_t info{};
+    int result;
+    do {
+        result = waitid(P_PID, static_cast<id_t>(child.pid), &info, WEXITED | WNOWAIT);
+    } while (result == -1 && errno == EINTR);
+    require(result == 0 && info.si_pid == child.pid && info.si_code == CLD_EXITED && info.si_status == 41,
+            "unrelated child must have a waitable exit before the first scan");
+    return child.pid;
 }
 
 using Clock = std::chrono::steady_clock;
@@ -832,6 +848,7 @@ int main(int argc, char** argv) {
         check_pool();
         return EXIT_SUCCESS;
     }
+    if (argc == 2 && std::strcmp(argv[1], sibling) == 0) return 41;
     if (argc == 2 && std::strcmp(argv[1], gated) == 0) {
         char byte = 0;
         return read(STDIN_FILENO, &byte, 1) == 1 && byte == 'x' ? 19 : 1;
@@ -886,6 +903,7 @@ int main(int argc, char** argv) {
     const pid_t earlier = spawn_with_stream(args, gate[0], STDIN_FILENO);
     close(gate[0]);
 
+    const pid_t unrelated = waitable_sibling();
     std::atomic<bool> observed_live{false};
     int earlier_status = 0;
     std::thread reaper([&] {
@@ -912,6 +930,7 @@ int main(int argc, char** argv) {
     reaper.join();
     require(WIFEXITED(earlier_status) && WEXITSTATUS(earlier_status) == 19, "earlier exit status");
     require(waitpid(earlier, nullptr, WNOHANG) == -1 && errno == ECHILD, "earlier child was reaped");
+    require(collect(unrelated) == 41, "original owner must recover unrelated exit status");
     require(failed.acknowledged && success.acknowledged, "command helper startup");
     require(failed.status == EXIT_FAILURE, "rejected command exit status");
     require(failed.output.empty(), "rejected command wrote to stdout");
