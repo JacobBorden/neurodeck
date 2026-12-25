@@ -478,10 +478,30 @@ Normal collection handles the first command and shutdown handles the
 second. Each pass must collect only its own PID with status 7. The original
 owner then waits for the separate PID and receives status 41.
 
-This synchronous checkpoint cannot collect children while input is idle.
-It does not install the proposed worker or change fork and exec. The
+### Linux child exit at a terminal prompt
+
+The same `ShellExitReparenting` test uses a private pseudo-terminal for
+canonical input and separate pipes for stdout and stderr. It requires
+Linux procfs and a working PTY pair. After the second foreground wait
+reports EIO and the prompt returns, the supervisor opens the child gate.
+It checks for a zombie with the shell as its parent in the child's
+`/proc/<pid>/stat` record, sends a blank line and verifies the same state
+at the next prompt. A blank line produces no scan or receipt.
+
+In one run, `open resumed` must dispatch, the PID must disappear and the
+shell must report a single scan and exit status 19 by the next prompt.
+Terminal EOF must then produce no further receipt. In the other run the
+supervisor sends the terminal's EOF character directly at the empty
+prompt. Shutdown must perform the one scan and report status 19. Neither
+run may leave a child for the supervisor to collect. Each interaction
+has a five-second deadline.
+
+This characterizes a limitation of the synchronous shell. It leaves an
+exited child waitable while input is idle. A future idle reaper will
+need a new expectation for that interval.
+The fixture leaves the proposed worker and launch path unchanged. The
 command tests catch sink exceptions outside the production loop. Recovery
 from capture and output exceptions in the shell itself, reliable delivery
-when stderr fails, startup acknowledgement, PTY behavior, cancellation,
+when stderr fails, startup acknowledgement, terminal job control, cancellation,
 a full Lua-disabled build and other platforms remain open. Shell commands
 and plugins remain trusted execution.
