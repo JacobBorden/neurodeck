@@ -5,10 +5,18 @@
 #include <algorithm>
 #include <memory> // For std::unique_ptr, if not already via other headers
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <cstdio>
 #include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
+#ifdef __linux__
+#include <cerrno>
+#include <poll.h>
+#include <termios.h>
+#endif
 #include "command.hpp"
+#include "exec_session.hpp"
 #include "tokenize.hpp"
 #include "command_registry.hpp" // Include the new CommandRegistry header
 
@@ -22,6 +30,53 @@ bool is_executable(const std::string& path) {
            (sb.st_mode & S_IXUSR || sb.st_mode & S_IXGRP || sb.st_mode & S_IXOTH);
 }
 
+// Keep the shutdown summary independent of the command's C++ stream state.
+static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
+    using Outcome = Neurodeck::ExecSession::Outcome;
+    for (const auto& receipt : receipts) {
+        const auto pid = static_cast<long>(receipt.pid);
+        switch (receipt.outcome) {
+        case Outcome::none:
+            break;
+        case Outcome::pending:
+            std::fprintf(stderr, "exec: child %ld pending at exit\n", pid);
+            break;
+        case Outcome::lost:
+            std::fprintf(stderr, "exec: child %ld no longer waitable\n", pid);
+            break;
+        case Outcome::reaped:
+            if (WIFEXITED(receipt.status)) {
+                std::fprintf(stderr, "exec: child %ld exited with status %d\n",
+                             pid, WEXITSTATUS(receipt.status));
+            } else if (WIFSIGNALED(receipt.status)) {
+                std::fprintf(stderr, "exec: child %ld killed by signal %d\n",
+                             pid, WTERMSIG(receipt.status));
+            }
+            break;
+        }
+    }
+}
+
+#ifdef __linux__
+// Linux canonical terminals provide one line per read. Polling a pipe or
+// file here could strand a second line already buffered by std::cin.
+static void collect_while_idle(Neurodeck::ExecSession& session) {
+    if (!session.has_pending_children() || !std::cin.good()) return;
+    termios mode{};
+    if (tcgetattr(STDIN_FILENO, &mode) != 0 || !(mode.c_lflag & ICANON)) return;
+
+    std::cout.flush();
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    constexpr int scan_interval_ms = 50;
+    do {
+        const int ready = poll(&input, 1, scan_interval_ms);
+        // Leave input, hangup and terminal errors to the usual getline path.
+        if (ready > 0 || (ready < 0 && errno != EINTR)) return;
+        report_children(session.collect());
+    } while (session.has_pending_children());
+}
+#endif
+
 /**
  * @brief Main entry point for the Neurodeck shell application.
  * 
@@ -33,19 +88,22 @@ bool is_executable(const std::string& path) {
 int main(){
     // Instantiate the CommandRegistry, which will hold all available commands,
     // managing their lifecycle and providing access for execution.
-    Neurodeck::CommandRegistry registry; 
+    Neurodeck::ExecSession session;
+    Neurodeck::CommandRegistry registry;
 
     // Load all standard, built-in commands into the registry.
     // This makes commands like 'ls', 'help', 'exit', etc., available at startup.
-    Neurodeck::populate_default_commands(registry); 
+    Neurodeck::populate_session_commands(registry, session);
 
     std::cout << "Welcome to Neurodeck shell! Type 'help' for a list of commands.\n";
     std::string input;
 
     bool running = true;
-    // The condition `std::cout << "neurodeck> "` is to ensure the prompt is displayed before each input.
-    // std::getline returns true if input is successfully read, false on EOF or error.
-    while(running && std::cout << "neurodeck> " && std::getline(std::cin, input)){
+    while (running && std::cout << "neurodeck> ") {
+#ifdef __linux__
+        collect_while_idle(session);
+#endif
+        if (!std::getline(std::cin, input)) break;
         auto tokens = tokenize(input);
         if(tokens.empty()) {
             // If the input is empty, just show the prompt again.
@@ -53,6 +111,7 @@ int main(){
         }
 
         const std::string& command_or_path = tokens[0];
+        if (command_or_path != "exit") report_children(session.collect());
 
         if (std::filesystem::exists(command_or_path)) {
             if (command_or_path.length() > 4 && command_or_path.substr(command_or_path.length() - 4) == ".lua") {
@@ -91,6 +150,8 @@ int main(){
             std::cout << "Unknown command: " << tokens[0] << ". Type 'help' for a list of commands.\n";
         }
     }
+
+    report_children(session.shutdown());
 
     // Check if the loop exited due to EOF or an error other than explicit 'exit' command
     if (std::cin.eof()) {
