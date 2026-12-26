@@ -13,9 +13,14 @@ extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
     static bool injected = false;
     static bool deferred = false;
     if (options != 0 || pid <= 0 || deferred) {
+        // A scan marker lets the supervisor release the gated child. Emit
+        // it only after the wait so that the first live scan is observable.
+        const pid_t result = __real_waitpid(pid, status, options);
+        const int wait_error = errno;
         std::fprintf(stderr, "fixture %s %ld\n", options == WNOHANG ? "scan" : "unexpected",
                      static_cast<long>(pid));
-        return __real_waitpid(pid, status, options);
+        errno = wait_error;
+        return result;
     }
     if (injected) {
         // Make the third child waitable before returning control to the shell.

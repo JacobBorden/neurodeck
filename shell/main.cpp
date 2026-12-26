@@ -10,6 +10,11 @@
 #include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
+#ifdef __linux__
+#include <cerrno>
+#include <poll.h>
+#include <termios.h>
+#endif
 #include "command.hpp"
 #include "exec_session.hpp"
 #include "tokenize.hpp"
@@ -52,6 +57,26 @@ static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
     }
 }
 
+#ifdef __linux__
+// Linux canonical terminals provide one line per read. Polling a pipe or
+// file here could strand a second line already buffered by std::cin.
+static void collect_while_idle(Neurodeck::ExecSession& session) {
+    if (!session.has_pending_children() || !std::cin.good()) return;
+    termios mode{};
+    if (tcgetattr(STDIN_FILENO, &mode) != 0 || !(mode.c_lflag & ICANON)) return;
+
+    std::cout.flush();
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    constexpr int scan_interval_ms = 50;
+    do {
+        const int ready = poll(&input, 1, scan_interval_ms);
+        // Leave input, hangup and terminal errors to the usual getline path.
+        if (ready > 0 || (ready < 0 && errno != EINTR)) return;
+        report_children(session.collect());
+    } while (session.has_pending_children());
+}
+#endif
+
 /**
  * @brief Main entry point for the Neurodeck shell application.
  * 
@@ -74,9 +99,11 @@ int main(){
     std::string input;
 
     bool running = true;
-    // The condition `std::cout << "neurodeck> "` is to ensure the prompt is displayed before each input.
-    // std::getline returns true if input is successfully read, false on EOF or error.
-    while(running && std::cout << "neurodeck> " && std::getline(std::cin, input)){
+    while (running && std::cout << "neurodeck> ") {
+#ifdef __linux__
+        collect_while_idle(session);
+#endif
+        if (!std::getline(std::cin, input)) break;
         auto tokens = tokenize(input);
         if(tokens.empty()) {
             // If the input is empty, just show the prompt again.

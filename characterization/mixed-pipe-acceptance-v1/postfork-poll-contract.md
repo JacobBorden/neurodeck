@@ -480,25 +480,37 @@ owner then waits for the separate PID and receives status 41.
 
 ### Linux child exit at a terminal prompt
 
-The same `ShellExitReparenting` test uses a private pseudo-terminal for
-canonical input and separate pipes for stdout and stderr. It requires
-Linux procfs and a working PTY pair. After the second foreground wait
-reports EIO and the prompt returns, the supervisor opens the child gate.
-It checks for a zombie with the shell as its parent in the child's
-`/proc/<pid>/stat` record, sends a blank line and verifies the same state
-at the next prompt. A blank line produces no scan or receipt.
+At `b972f25`, a child that exited after a foreground wait error could
+remain a zombie until the next nonempty command or shutdown. The Linux
+shell now checks for pending session children before reading a line from
+a canonical terminal. While any remain, it flushes the prompt and polls
+stdin with a 50 ms timeout. A timeout or interrupted poll triggers one
+nonblocking exact-PID pass. Only terminal results produce diagnostics.
+The last retirement ends polling. Input readiness, hangup or a permanent
+poll error returns control to the usual `getline` path.
 
-In one run, `open resumed` must dispatch, the PID must disappear and the
-shell must report a single scan and exit status 19 by the next prompt.
-Terminal EOF must then produce no further receipt. In the other run the
-supervisor sends the terminal's EOF character directly at the empty
-prompt. Shutdown must perform the one scan and report status 19. Neither
-run may leave a child for the supervisor to collect. Each interaction
-has a five-second deadline.
+This is a single-threaded check at the prompt. It assumes the shell is
+the only reader of a canonical terminal with normal line delimiters.
+It does not run inside a blocked read, command or diagnostic write. Pipes,
+files and noncanonical terminals keep the previous behavior because
+polling a descriptor can miss input already buffered by the stream.
+There is no new thread, signal handler or change to the launch path.
 
-This characterizes a limitation of the synchronous shell. It leaves an
-exited child waitable while input is idle. A future idle reaper will
-need a new expectation for that interval.
+`ShellExitReparenting` uses a private Linux pseudo-terminal and separate
+stdout and stderr pipes. After the second foreground wait reports EIO,
+the supervisor waits for a real nonblocking scan while the child is
+gated. Each interaction has a five-second deadline.
+
+- Release the child without sending input. Before terminal EOF, require
+  one status 19 receipt, disappearance of the PID from procfs and a
+  running shell. Shutdown must not repeat the receipt.
+- Send a blank line while the child is live and begin typing `open res`.
+  Release the child and require the same receipt before completing
+  `umed` and a newline. The shell must dispatch `open resumed` normally.
+- Send terminal EOF while the gate is still closed. Shutdown must report
+  the pending PID once and exit. The supervisor verifies adoption of the
+  live child, opens the gate and collects its status 19.
+
 The fixture leaves the proposed worker and launch path unchanged. The
 command tests catch sink exceptions outside the production loop. Recovery
 from capture and output exceptions in the shell itself, reliable delivery

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "commands/exec_command.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <sys/types.h>
@@ -27,6 +28,10 @@ public:
     using Receipts = std::array<Receipt, capacity>;
 
     // Only between invocations, never during capture or a foreground wait.
+    [[nodiscard]] bool has_pending_children() const noexcept {
+        return !closed_ && std::any_of(children_.begin(), children_.end(),
+                                       [](pid_t pid) { return pid > 0; });
+    }
     [[nodiscard]] Receipts collect() noexcept;
     [[nodiscard]] Receipts shutdown() noexcept;
 

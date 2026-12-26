@@ -51,27 +51,21 @@ def link_fixture(root):
     (root / 'child.py').symlink_to(Path(__file__).resolve())
 
 
-def read_prompt(stream, deadline):
+def read_until(stream, deadline, suffix):
     data = bytearray()
-    while not data.endswith(b'neurodeck> '):
+    while not data.endswith(suffix):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
-            raise TimeoutError(f'waiting for prompt after {data!r}')
+            raise TimeoutError(f'waiting for {suffix!r} after {data!r}')
         chunk = os.read(stream.fileno(), 4096)
         if not chunk:
-            raise EOFError(f'shell closed before prompt after {data!r}')
+            raise EOFError(f'shell closed before {suffix!r} after {data!r}')
         data.extend(chunk)
     return data
 
 
-def wait_for_exit(pid, parent, deadline):
-    # The shell owns the wait. Observe its zombie without consuming status.
-    while time.monotonic() < deadline:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        if fields[:2] == ['Z', str(parent)]:
-            return
-        time.sleep(0.005)
-    raise TimeoutError(f'no exited child {pid} under shell {parent}')
+def read_prompt(stream, deadline):
+    return read_until(stream, deadline, b'neurodeck> ')
 
 
 def reap_leftovers():
@@ -151,7 +145,7 @@ class ShellExitTest(unittest.TestCase):
         self.assertEqual(stdout.count('Exiting Neurodeck shell. Goodbye!'), 1)
         self.assertNotIn(str(pending), stdout)
 
-    def check_terminal(self, root, resume):
+    def check_terminal(self, root, ending):
         link_fixture(root)
         with ExitStack() as stack:
             master, slave = os.openpty()
@@ -177,32 +171,48 @@ class ShellExitTest(unittest.TestCase):
                 pending, parent = map(int, (root / 'pending').read_text().split())
                 self.assertEqual((first, parent), (shell.pid, shell.pid))
 
-                # The prompt follows all synchronous diagnostics on the other pipe.
-                os.set_blocking(shell.stderr.fileno(), False)
                 failure = os.strerror(errno.EIO)
                 expected = (f'fixture collected {completed}\n'
                             'Command exited with status 7\n'
                             f'fixture unresolved {pending}\n'
-                            f'Failed to wait for child process: {failure}\n')
-                self.assertEqual(shell.stderr.read(), expected.encode())
-                receipt = (f'fixture scan {pending}\n'
-                           f'exec: child {pending} exited with status 19\n').encode()
+                            f'Failed to wait for child process: {failure}\n').encode()
+                scan = f'fixture scan {pending}\n'.encode()
+                receipt = f'exec: child {pending} exited with status 19\n'.encode()
 
-                # Release only after the shell has returned to the prompt.
-                gate.write(b'x')
-                wait_for_exit(pending, shell.pid, deadline)
-                os.write(master, b'\n')
-                self.assertEqual(read_prompt(shell.stdout, deadline), b'neurodeck> ')
-                wait_for_exit(pending, shell.pid, deadline)
-                self.assertIsNone(shell.stderr.read())
-                if resume:
-                    os.write(master, b'open resumed\n')
-                    response = read_prompt(shell.stdout, deadline)
-                    self.assertIn(b"Attempting to open 'resumed'", response)
-                    self.assertEqual(shell.stderr.read(), receipt)
+                # Keep the child live for at least one idle scan. A blank line
+                # must still return a prompt while the child is gated.
+                before = read_until(shell.stderr, deadline, scan)
+                self.assertEqual(before, expected + scan * before.count(scan))
+                if ending == 'command':
+                    os.write(master, b'\n')
+                    self.assertEqual(read_prompt(shell.stdout, deadline), b'neurodeck> ')
+                    os.write(master, b'open res')
+
+                if ending != 'live-eof':
+                    # No further input, including EOF, until the shell reaps this PID.
+                    gate.write(b'x')
+                    after = read_until(shell.stderr, deadline, receipt)
+                    self.assertGreaterEqual(after.count(scan), 1)
+                    self.assertEqual(after, scan * after.count(scan) + receipt)
                     self.assertFalse(Path(f'/proc/{pending}').exists())
+                    self.assertIsNone(shell.poll())
+                    if ending == 'command':
+                        os.write(master, b'umed\n')
+                        response = read_prompt(shell.stdout, deadline)
+                        self.assertIn(b"Attempting to open 'resumed'", response)
                 os.write(master, eof)
                 out, err = shell.communicate(timeout=max(0, deadline - time.monotonic()))
+                if ending == 'live-eof':
+                    live, waited, status = collect_adopted(pending, gate)
+                    self.assertTrue(live)
+                    self.assertEqual(waited, pending)
+                    self.assertTrue(os.WIFEXITED(status))
+                    self.assertEqual(os.WEXITSTATUS(status), 19)
+                    self.assertGreaterEqual(err.count(scan), 1)
+                    self.assertEqual(err, scan * err.count(scan)
+                                     + f'exec: child {pending} pending at exit\n'.encode())
+                else:
+                    self.assertEqual(err, b'')
             finally:
                 gate.close()
                 if shell.poll() is None:
@@ -213,12 +223,11 @@ class ShellExitTest(unittest.TestCase):
         self.assertEqual(adopted, [])
         self.assertEqual(shell.returncode, 0, err)
         self.assertTrue(out.startswith(b'\nExiting Neurodeck shell. Goodbye!\n'), out)
-        self.assertEqual(err, b'' if resume else receipt)
 
     def test_child_exits_at_terminal_prompt(self):
-        for resume in (True, False):
-            with self.subTest(resume=resume), tempfile.TemporaryDirectory() as directory:
-                self.check_terminal(Path(directory), resume)
+        for ending in ('command', 'eof', 'live-eof'):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
+                self.check_terminal(Path(directory), ending)
 
     def test_live_child_at_exit(self):
         for ending in ('exit\nexec ./python -I child.py --child must-not-run 0\n', ''):
