@@ -51,9 +51,9 @@ def link_fixture(root):
     (root / 'child.py').symlink_to(Path(__file__).resolve())
 
 
-def read_until(stream, deadline, suffix):
+def read_until(stream, deadline, suffix, count=1):
     data = bytearray()
-    while not data.endswith(suffix):
+    while not data.endswith(suffix) or data.count(suffix) < count:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
             raise TimeoutError(f'waiting for {suffix!r} after {data!r}')
@@ -131,42 +131,71 @@ class ShellExitTest(unittest.TestCase):
 
         # Compare the shell's own receipts with independent child records.
         failure = f'Failed to wait for child process: {os.strerror(errno.EIO)}\n'
-        self.assertEqual(stderr, f'fixture collected {completed}\n'
+        # A slow pipe read can add live scans, or retire the third child
+        # before shutdown. In either order each final receipt is unique.
+        scan = f'fixture scan {pending}\n'
+        before, marker, after = stderr.partition(f'fixture deferred {deferred}\n')
+        self.assertTrue(marker, stderr)
+        self.assertGreaterEqual(before.count(scan), 1)
+        self.assertEqual(before, f'fixture collected {completed}\n'
                          'Command exited with status 7\n'
-                         f'fixture unresolved {pending}\n'
-                         f'{failure}fixture scan {pending}\n'
-                         f'fixture deferred {deferred}\n'
-                         f'{failure}fixture scan {pending}\n'
-                         f'fixture scan {deferred}\n'
-                         f'exec: child {pending} pending at exit\n'
-                         f'exec: child {deferred} {outcome}\n')
+                         f'fixture unresolved {pending}\n{failure}' + scan * before.count(scan))
+        both = f'{failure}{scan}fixture scan {deferred}\n'
+        pending_exit = f'exec: child {pending} pending at exit\n'
+        result = f'exec: child {deferred} {outcome}\n'
+        if after.startswith(both + result):
+            self.assertGreaterEqual(after.count(scan), 2)
+            self.assertEqual(after, both + result + scan * (after.count(scan) - 1) + pending_exit)
+        else:
+            self.assertEqual(after, both + pending_exit + result)
         self.assertFalse((root / 'must-not-run').exists())
         self.assertEqual(stdout.count('Exiting Neurodeck shell...'), int(bool(ending)))
         self.assertEqual(stdout.count('Exiting Neurodeck shell. Goodbye!'), 1)
         self.assertNotIn(str(pending), stdout)
 
-    def check_terminal(self, root, ending):
+    def check_prompt(self, root, ending, *, pipe=False):
         link_fixture(root)
         with ExitStack() as stack:
-            master, slave = os.openpty()
-            stack.callback(os.close, master)
-            stack.callback(os.close, slave)
-            attrs = termios.tcgetattr(slave)
-            self.assertTrue(attrs[3] & termios.ICANON)
-            eof = attrs[6][termios.VEOF]
+            if pipe:
+                source, writer = os.pipe()
+                feed = stack.enter_context(os.fdopen(writer, 'wb', 0))
+                send = feed.write
+                finish = feed.close
+            else:
+                master, source = os.openpty()
+                stack.callback(os.close, master)
+                attrs = termios.tcgetattr(source)
+                self.assertTrue(attrs[3] & termios.ICANON)
+
+                def send(data):
+                    return os.write(master, data)
+
+                def finish():
+                    send(attrs[6][termios.VEOF])
+
+            stack.callback(os.close, source)
             reader, writer = os.pipe()
             stack.callback(os.close, reader)
             gate = stack.enter_context(os.fdopen(writer, 'wb', 0))
             shell = stack.enter_context(subprocess.Popen(
-                [SHELL], cwd=root, stdin=slave, stdout=subprocess.PIPE,
+                [SHELL], cwd=root, stdin=source, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=(reader,), bufsize=0))
             deadline = time.monotonic() + 5
             try:
                 read_prompt(shell.stdout, deadline)
                 for mode in ('completed', 'pending'):
                     line = f'exec ./python -I child.py --child {mode} {reader}\n'
-                    os.write(master, line.encode())
-                    read_prompt(shell.stdout, deadline)
+                    if pipe and mode == 'pending':
+                        # One write gives getline a chance to read ahead. Keep the
+                        # pipe open without sending more until the child exits.
+                        batch = line.encode() + b'open buffered\nopen res'
+                        self.assertEqual(send(batch), len(batch))
+                        response = read_until(shell.stdout, deadline, b'neurodeck> ', count=2)
+                        self.assertEqual(response.count(b"Attempting to open 'buffered'"), 1)
+                        self.assertEqual(response.count(b'neurodeck> '), 2)
+                    else:
+                        send(line.encode())
+                        read_prompt(shell.stdout, deadline)
                 completed, first = map(int, (root / 'completed').read_text().split())
                 pending, parent = map(int, (root / 'pending').read_text().split())
                 self.assertEqual((first, parent), (shell.pid, shell.pid))
@@ -179,14 +208,14 @@ class ShellExitTest(unittest.TestCase):
                 scan = f'fixture scan {pending}\n'.encode()
                 receipt = f'exec: child {pending} exited with status 19\n'.encode()
 
-                # Keep the child live for at least one idle scan. A blank line
-                # must still return a prompt while the child is gated.
-                before = read_until(shell.stderr, deadline, scan)
+                # A buffered command also causes one dispatch scan. Require
+                # another scan while waiting for the rest of the line.
+                before = read_until(shell.stderr, deadline, scan, count=2 if pipe else 1)
                 self.assertEqual(before, expected + scan * before.count(scan))
-                if ending == 'command':
-                    os.write(master, b'\n')
+                if not pipe and ending == 'command':
+                    send(b'\n')
                     self.assertEqual(read_prompt(shell.stdout, deadline), b'neurodeck> ')
-                    os.write(master, b'open res')
+                    send(b'open res')
 
                 if ending != 'live-eof':
                     # No further input, including EOF, until the shell reaps this PID.
@@ -197,10 +226,10 @@ class ShellExitTest(unittest.TestCase):
                     self.assertFalse(Path(f'/proc/{pending}').exists())
                     self.assertIsNone(shell.poll())
                     if ending == 'command':
-                        os.write(master, b'umed\n')
+                        send(b'umed\n')
                         response = read_prompt(shell.stdout, deadline)
-                        self.assertIn(b"Attempting to open 'resumed'", response)
-                os.write(master, eof)
+                        self.assertEqual(response.count(b"Attempting to open 'resumed'"), 1)
+                finish()
                 out, err = shell.communicate(timeout=max(0, deadline - time.monotonic()))
                 if ending == 'live-eof':
                     live, waited, status = collect_adopted(pending, gate)
@@ -222,12 +251,22 @@ class ShellExitTest(unittest.TestCase):
 
         self.assertEqual(adopted, [])
         self.assertEqual(shell.returncode, 0, err)
-        self.assertTrue(out.startswith(b'\nExiting Neurodeck shell. Goodbye!\n'), out)
+        if pipe and ending != 'command':
+            # EOF dispatches the unterminated final line exactly once.
+            self.assertEqual(out.count(b"Attempting to open 'res'"), 1)
+            self.assertIn(b'neurodeck> \nExiting Neurodeck shell. Goodbye!\n', out)
+        else:
+            self.assertTrue(out.startswith(b'\nExiting Neurodeck shell. Goodbye!\n'), out)
 
     def test_child_exits_at_terminal_prompt(self):
         for ending in ('command', 'eof', 'live-eof'):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
-                self.check_terminal(Path(directory), ending)
+                self.check_prompt(Path(directory), ending)
+
+    def test_child_exits_during_pipe_read(self):
+        for ending in ('command', 'eof', 'live-eof'):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
+                self.check_prompt(Path(directory), ending, pipe=True)
 
     def test_live_child_at_exit(self):
         for ending in ('exit\nexec ./python -I child.py --child must-not-run 0\n', ''):

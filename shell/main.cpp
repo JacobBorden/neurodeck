@@ -12,6 +12,10 @@
 #include <filesystem>
 #ifdef __linux__
 #include <cerrno>
+#include <chrono>
+#include <future>
+#include <new>
+#include <system_error>
 #include <poll.h>
 #include <termios.h>
 #endif
@@ -58,16 +62,35 @@ static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
 }
 
 #ifdef __linux__
-// Linux canonical terminals provide one line per read. Polling a pipe or
-// file here could strand a second line already buffered by std::cin.
-static void collect_while_idle(Neurodeck::ExecSession& session) {
-    if (!session.has_pending_children() || !std::cin.good()) return;
+constexpr int scan_interval_ms = 50;
+
+static bool read_pipe_line(Neurodeck::ExecSession& session, std::string& input) {
+    // A descriptor poll cannot see lines already buffered by std::cin.
+    // Only the read moves off the dispatcher. Join it before any dispatch
+    // (including fork), even if the last child retires during the read.
+    auto read = [&input] { return static_cast<bool>(std::getline(std::cin, input)); };
+    std::future<bool> line;
+    try {
+        line = std::async(std::launch::async, read);
+    } catch (const std::system_error&) {
+        return read();
+    } catch (const std::bad_alloc&) {
+        return read();
+    }
+    while (session.has_pending_children() &&
+           line.wait_for(std::chrono::milliseconds(scan_interval_ms)) == std::future_status::timeout) {
+        report_children(session.collect());
+    }
+    return line.get();
+}
+
+// Linux canonical terminals provide one line per read.
+static void collect_at_terminal(Neurodeck::ExecSession& session) {
     termios mode{};
     if (tcgetattr(STDIN_FILENO, &mode) != 0 || !(mode.c_lflag & ICANON)) return;
 
     std::cout.flush();
     pollfd input{STDIN_FILENO, POLLIN, 0};
-    constexpr int scan_interval_ms = 50;
     do {
         const int ready = poll(&input, 1, scan_interval_ms);
         // Leave input, hangup and terminal errors to the usual getline path.
@@ -76,6 +99,21 @@ static void collect_while_idle(Neurodeck::ExecSession& session) {
     } while (session.has_pending_children());
 }
 #endif
+
+static bool read_command(Neurodeck::ExecSession& session, std::string& input) {
+#ifdef __linux__
+    if (session.has_pending_children() && std::cin.good()) {
+        struct stat info{};
+        if (fstat(STDIN_FILENO, &info) == 0 && S_ISFIFO(info.st_mode)) {
+            return read_pipe_line(session, input);
+        }
+        collect_at_terminal(session);
+    }
+#else
+    (void)session;
+#endif
+    return static_cast<bool>(std::getline(std::cin, input));
+}
 
 /**
  * @brief Main entry point for the Neurodeck shell application.
@@ -100,10 +138,7 @@ int main(){
 
     bool running = true;
     while (running && std::cout << "neurodeck> ") {
-#ifdef __linux__
-        collect_while_idle(session);
-#endif
-        if (!std::getline(std::cin, input)) break;
+        if (!read_command(session, input)) break;
         auto tokens = tokenize(input);
         if(tokens.empty()) {
             // If the input is empty, just show the prompt again.

@@ -460,8 +460,9 @@ test-only waitpid wrapper. For both exit and pipe EOF, a first child exits
 with status 7 and is collected once. A second closes the capture streams
 and waits on a private gate. The wrapper confirms a zero nonblocking wait
 before injecting EIO. A third child becomes waitable before another EIO.
-The final scan must identify the second PID as pending and account for the
-third PID exactly once. Separate cases cover status 23, SIGTERM and ECHILD
+Shutdown must identify the second PID as pending. The shell must account
+for the third PID exactly once, either during a slow pipe read or in the
+final scan. Separate cases cover status 23, SIGTERM and ECHILD
 after another waiter consumes the child. No queued command runs after exit.
 
 Each child records its own PID and original parent. A Python subreaper
@@ -491,10 +492,9 @@ poll error returns control to the usual `getline` path.
 
 This is a single-threaded check at the prompt. It assumes the shell is
 the only reader of a canonical terminal with normal line delimiters.
-It does not run inside a blocked read, command or diagnostic write. Pipes,
-files and noncanonical terminals keep the previous behavior because
-polling a descriptor can miss input already buffered by the stream.
-There is no new thread, signal handler or change to the launch path.
+It does not run inside a blocked terminal read, command or diagnostic
+write. Files and noncanonical terminals keep the previous behavior.
+The terminal path creates no thread and changes no signal handler.
 
 `ShellExitReparenting` uses a private Linux pseudo-terminal and separate
 stdout and stderr pipes. After the second foreground wait reports EIO,
@@ -517,3 +517,35 @@ from capture and output exceptions in the shell itself, reliable delivery
 when stderr fails, startup acknowledgement, terminal job control, cancellation,
 a full Lua-disabled build and other platforms remain open. Shell commands
 and plugins remain trusted execution.
+
+### Linux child exit while reading a pipe
+
+At `a139980`, a partial command on a pipe could keep the shell blocked in
+`getline` with a waitable child until the writer sent more bytes or closed.
+Polling stdin before reading can also strand a complete command already
+buffered by the stream.
+
+When a Linux pipe or FIFO supplies stdin and a session PID is pending,
+the dispatcher starts one asynchronous `getline` into its line buffer.
+The reader has exclusive use of that buffer and never touches the session.
+The dispatcher waits on the future in 50 ms intervals and makes one
+nonblocking exact-PID pass per timeout. When no PID remains, it waits
+for the same read without further scans. Getting the result joins the
+reader before tokenization, any later fork, or shutdown. There is no
+concurrent launcher or change to inherited stdin flags or buffering.
+
+If the reader cannot start due to a system or allocation error, the
+dispatcher falls back to synchronous input. With that fallback, or if
+stdin cannot be identified, a blocked pipe read can still delay collection.
+The interval is a scheduling target. A blocked diagnostic can also delay
+progress. This does not implement the proposed session reaper or command
+cancellation.
+
+The pipe cases in `ShellExitReparenting` send the gated command, a complete
+`open buffered` and a partial `open res` in one write. Keep the writer open.
+Require the complete command once and a live scan beyond the command's
+own scan. In two cases release the child and require one status 19 and
+PID retirement before any more input. Complete the line as `open resumed`
+or close the pipe and require the unterminated `open res` once. In a third
+case close the pipe with the child still gated. Require the partial line,
+one pending receipt, adoption and exact collection by the supervisor.

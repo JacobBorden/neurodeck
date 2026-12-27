@@ -84,6 +84,11 @@ target_link_libraries(neurodeck_shell
     PRIVATE shell dl
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    target_link_libraries(neurodeck_shell PRIVATE Threads::Threads)
+endif()
+
 # Optionally define installation rules
 install(TARGETS neurodeck_shell DESTINATION bin)
 install(TARGETS shell DESTINATION lib)
