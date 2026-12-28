@@ -14,6 +14,9 @@ import time
 import unittest
 
 
+EXIT_AND_EOF = ('exit\nexec ./python -I child.py --child must-not-run 0\n', '')
+
+
 def child(mode, gate):
     # Report identity independently of both the wait wrapper and shell output.
     Path(mode).write_text(f'{os.getpid()} {os.getppid()}')
@@ -84,11 +87,18 @@ def reap_leftovers():
     raise TimeoutError('child still running after shell and gate closed')
 
 
+def fixture_env():
+    env = os.environ.copy()
+    for key in ('FIXTURE_STEAL_WAIT', 'FIXTURE_SIGNAL', 'FIXTURE_READER_ERROR'):
+        env.pop(key, None)
+    return env
+
+
 class ShellExitTest(unittest.TestCase):
-    def check_exit(self, root, ending, variant, outcome):
-        env = os.environ.copy()
-        for key in ('FIXTURE_STEAL_WAIT', 'FIXTURE_SIGNAL'):
-            env.pop(key, None)
+    def check_exit(self, root, ending, variant, outcome, *, reader_error=None):
+        env = fixture_env()
+        if reader_error:
+            env['FIXTURE_READER_ERROR'] = reader_error
         if variant:
             env[variant] = '1'
         link_fixture(root)
@@ -136,14 +146,20 @@ class ShellExitTest(unittest.TestCase):
         scan = f'fixture scan {pending}\n'
         before, marker, after = stderr.partition(f'fixture deferred {deferred}\n')
         self.assertTrue(marker, stderr)
-        self.assertGreaterEqual(before.count(scan), 1)
+        # With synchronous fallback there is exactly one dispatch scan
+        # before the third command and no idle scans before shutdown.
+        fault = f'fixture reader {reader_error}\n' if reader_error else ''
+        if reader_error:
+            self.assertEqual(before.count(scan), 1)
+        else:
+            self.assertGreaterEqual(before.count(scan), 1)
         self.assertEqual(before, f'fixture collected {completed}\n'
                          'Command exited with status 7\n'
-                         f'fixture unresolved {pending}\n{failure}' + scan * before.count(scan))
-        both = f'{failure}{scan}fixture scan {deferred}\n'
+                         f'fixture unresolved {pending}\n{failure}{fault}' + scan * before.count(scan))
+        both = f'{failure}{fault}{scan}fixture scan {deferred}\n'
         pending_exit = f'exec: child {pending} pending at exit\n'
         result = f'exec: child {deferred} {outcome}\n'
-        if after.startswith(both + result):
+        if not reader_error and after.startswith(both + result):
             self.assertGreaterEqual(after.count(scan), 2)
             self.assertEqual(after, both + result + scan * (after.count(scan) - 1) + pending_exit)
         else:
@@ -178,7 +194,7 @@ class ShellExitTest(unittest.TestCase):
             stack.callback(os.close, reader)
             gate = stack.enter_context(os.fdopen(writer, 'wb', 0))
             shell = stack.enter_context(subprocess.Popen(
-                [SHELL], cwd=root, stdin=source, stdout=subprocess.PIPE,
+                [SHELL], cwd=root, env=fixture_env(), stdin=source, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=(reader,), bufsize=0))
             deadline = time.monotonic() + 5
             try:
@@ -268,8 +284,15 @@ class ShellExitTest(unittest.TestCase):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
                 self.check_prompt(Path(directory), ending, pipe=True)
 
+    def test_pipe_reader_startup_failure(self):
+        for error in ('EAGAIN', 'bad_alloc'):
+            for ending in EXIT_AND_EOF:
+                with self.subTest(error=error, ending=ending), tempfile.TemporaryDirectory() as directory:
+                    self.check_exit(Path(directory), ending, None, 'exited with status 23',
+                                    reader_error=error)
+
     def test_live_child_at_exit(self):
-        for ending in ('exit\nexec ./python -I child.py --child must-not-run 0\n', ''):
+        for ending in EXIT_AND_EOF:
             for variant, outcome in (
                 (None, 'exited with status 23'),
                 ('FIXTURE_SIGNAL', f'killed by signal {signal.SIGTERM}'),

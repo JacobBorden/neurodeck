@@ -98,6 +98,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         LaunchHelperDualCapture LaunchHelperPool LaunchHelperWaitErrors LaunchHelperShutdown PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
 
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
+    target_compile_definitions(neurodeck_shell_exit_probe PRIVATE NEURODECK_SHELL_EXIT_PROBE)
     target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl Threads::Threads)
     set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid")
     add_test(NAME ShellExitReparenting COMMAND ${Python3_EXECUTABLE}

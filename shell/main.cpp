@@ -64,6 +64,10 @@ static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
 #ifdef __linux__
 constexpr int scan_interval_ms = 50;
 
+#ifdef NEURODECK_SHELL_EXIT_PROBE
+void inject_reader_startup_error();
+#endif
+
 static bool read_pipe_line(Neurodeck::ExecSession& session, std::string& input) {
     // A descriptor poll cannot see lines already buffered by std::cin.
     // Only the read moves off the dispatcher. Join it before any dispatch
@@ -71,6 +75,9 @@ static bool read_pipe_line(Neurodeck::ExecSession& session, std::string& input) 
     auto read = [&input] { return static_cast<bool>(std::getline(std::cin, input)); };
     std::future<bool> line;
     try {
+#ifdef NEURODECK_SHELL_EXIT_PROBE
+        inject_reader_startup_error();
+#endif
         line = std::async(std::launch::async, read);
     } catch (const std::system_error&) {
         return read();

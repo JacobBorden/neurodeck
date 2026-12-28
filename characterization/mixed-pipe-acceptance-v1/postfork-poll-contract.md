@@ -549,3 +549,23 @@ PID retirement before any more input. Complete the line as `open resumed`
 or close the pipe and require the unterminated `open res` once. In a third
 case close the pipe with the child still gated. Require the partial line,
 one pending receipt, adoption and exact collection by the supervisor.
+
+### Linux pipe reader startup failure
+
+Run `ctest --test-dir build -R '^ShellExitReparenting$' --output-on-failure`.
+Only the Linux exit probe injects exceptions immediately before
+`std::async`. The installed shell has no fault selector. These cases
+model a thread startup error (`std::system_error` with EAGAIN) and
+`std::bad_alloc` before the reader owns the input. They do not exhaust
+system resources or cover an exception inside an already running reader.
+
+For each error, send three commands in one batch followed by explicit
+`exit` and a forbidden fourth command, or by EOF. Require two fault
+markers, one before reading the third command and one before reading
+the exit command or EOF. Synchronous input must preserve the third
+command and the termination mode. Expect one dispatch scan before that
+command and one shutdown scan per owned PID. The completed child exits
+with status 7, the deferred child has one status 23 receipt, and the
+live child has one pending receipt. The supervisor must adopt the live
+child and collect status 19 once. This fallback can still postpone
+collection while waiting for more input.

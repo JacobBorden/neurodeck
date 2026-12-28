@@ -2,7 +2,23 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <new>
+#include <system_error>
 #include <sys/wait.h>
+
+// Model std::async startup failures before any reader owns the line.
+// This avoids exhausting host resources or depending on a library's ABI.
+void inject_reader_startup_error() {
+    const char* error = std::getenv("FIXTURE_READER_ERROR");
+    if (!error) return;
+    std::fprintf(stderr, "fixture reader %s\n", error);
+    if (std::strcmp(error, "EAGAIN") == 0) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+    if (std::strcmp(error, "bad_alloc") == 0) throw std::bad_alloc{};
+    std::abort();
+}
 
 extern "C" pid_t __real_waitpid(pid_t, int*, int);
 
