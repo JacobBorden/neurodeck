@@ -291,6 +291,61 @@ class ShellExitTest(unittest.TestCase):
                     self.check_exit(Path(directory), ending, None, 'exited with status 23',
                                     reader_error=error)
 
+    def check_blank_fallback(self, root, error, blank):
+        link_fixture(root)
+        reader, writer = os.pipe()
+        env = dict(fixture_env(), FIXTURE_READER_ERROR=error)
+        with os.fdopen(reader, 'rb'), os.fdopen(writer, 'wb', 0) as gate, \
+                subprocess.Popen([SHELL], cwd=root, env=env, pass_fds=(reader,),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, bufsize=0) as shell:
+            deadline = time.monotonic() + 5
+            try:
+                read_prompt(shell.stdout, deadline)
+                for mode in ('completed', 'pending'):
+                    shell.stdin.write(f'exec ./python -I child.py --child {mode} {reader}\n'.encode())
+                    read_prompt(shell.stdout, deadline)
+                pending, parent = map(int, (root / 'pending').read_text().split())
+                self.assertEqual(parent, shell.pid)
+                fault = f'fixture reader {error}\n'.encode()
+                before = read_until(shell.stderr, deadline, fault)
+                self.assertIn(f'fixture unresolved {pending}\n'.encode(), before)
+                self.assertNotIn(b'fixture scan', before)
+
+                # Ensure the child exited during the synchronous read. Only
+                # the shell can wait for it, so observe its state via procfs.
+                gate.write(b'x')
+                status = Path(f'/proc/{pending}/status')
+                while 'State:\tZ' not in status.read_text():
+                    if time.monotonic() >= deadline:
+                        self.fail('gated child did not become waitable')
+                    time.sleep(0.005)
+
+                shell.stdin.write(blank)
+                self.assertEqual(read_prompt(shell.stdout, deadline), b'neurodeck> ')
+                self.assertFalse(status.exists(), 'child still waitable at the next prompt')
+                receipt = f'exec: child {pending} exited with status 19\n'.encode()
+                self.assertEqual(read_until(shell.stderr, deadline, receipt),
+                                 f'fixture scan {pending}\n'.encode() + receipt)
+                self.assertIsNone(shell.poll())
+                out, err = shell.communicate(timeout=max(0, deadline - time.monotonic()))
+                self.assertEqual(shell.returncode, 0, err)
+                self.assertEqual(err, b'')
+                self.assertTrue(out.startswith(b'\nExiting Neurodeck shell. Goodbye!\n'), out)
+            finally:
+                gate.close()
+                if shell.poll() is None:
+                    shell.kill()
+                    shell.wait()
+                adopted = reap_leftovers()
+        self.assertEqual(adopted, [])
+
+    def test_blank_line_after_reader_failure(self):
+        for error in ('EAGAIN', 'bad_alloc'):
+            for blank in (b'\n', b' \t\n'):
+                with self.subTest(error=error, blank=blank), tempfile.TemporaryDirectory() as directory:
+                    self.check_blank_fallback(Path(directory), error, blank)
+
     def test_live_child_at_exit(self):
         for ending in EXIT_AND_EOF:
             for variant, outcome in (

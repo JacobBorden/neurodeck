@@ -440,8 +440,9 @@ The session command selects a free slot before pipe setup. A failed launch
 leaves it free. The parent stores the PID before capture. An exact foreground
 reap or ECHILD clears the slot before output, even if reporting throws.
 Other wait failures keep the PID. The shell makes one nonblocking exact-PID
-pass on subsequent nonempty input other than exit. If both records remain
-occupied, the next launch is refused before setup. No child is signaled.
+pass after each successful line read except explicit exit. This includes
+empty and whitespace-only lines. If both records remain occupied, the
+next launch is refused before setup. No child is signaled.
 
 Explicit exit and EOF close admission before a final pass. The pass returns
 one in-memory receipt per remaining PID before the shell writes any of them
@@ -569,3 +570,19 @@ with status 7, the deferred child has one status 23 receipt, and the
 live child has one pending receipt. The supervisor must adopt the live
 child and collect status 19 once. This fallback can still postpone
 collection while waiting for more input.
+
+### Blank input during synchronous fallback
+
+At `f412a43`, a blank line could send the shell back into a blocking
+read while a completed child still occupied a session slot. A blank
+line now triggers the same collection pass as an ordinary command,
+without dispatching a command. Explicit exit and EOF still use the
+shutdown pass. A stalled synchronous read can still delay collection
+until input resumes or the pipe closes.
+
+For each startup error above, keep the pipe open and release the gated
+child after the probe reports the failure. Wait for Linux procfs to
+show the child as a zombie before sending an empty line or a line of
+spaces and tabs. At the next prompt the PID must be gone. Require one
+exact-PID scan and one status 19 receipt before closing stdin. EOF must
+produce no further scan or receipt.

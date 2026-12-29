@@ -147,13 +147,12 @@ int main(){
     while (running && std::cout << "neurodeck> ") {
         if (!read_command(session, input)) break;
         auto tokens = tokenize(input);
-        if(tokens.empty()) {
-            // If the input is empty, just show the prompt again.
-            continue;
-        }
+        // Even a blank line may be the only break between blocking reads.
+        // Leave explicit exit to the single shutdown scan.
+        if (tokens.empty() || tokens.front() != "exit") report_children(session.collect());
+        if (tokens.empty()) continue;
 
-        const std::string& command_or_path = tokens[0];
-        if (command_or_path != "exit") report_children(session.collect());
+        const std::string& command_or_path = tokens.front();
 
         if (std::filesystem::exists(command_or_path)) {
             if (command_or_path.length() > 4 && command_or_path.substr(command_or_path.length() - 4) == ".lua") {
