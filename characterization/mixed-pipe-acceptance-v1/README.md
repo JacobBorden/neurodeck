@@ -116,3 +116,29 @@ The [proposed parent poll-error contract](postfork-poll-contract.md)
 defines descriptor closure, error preservation and bounded child handoff for
 this failure path. The probe does not cover capture allocation failures,
 child-side setup, arbitrary child lifetimes or full Lua-disabled builds.
+
+## Checking the shell with and without embedded Lua
+
+Use separate build directories. The enabled configure must report a Lua version.
+Disabling package discovery exercises the same shell and exit probe without
+linking the Lua library.
+
+```sh
+cmake -S . -B build-lua -DBUILD_TESTING=ON
+cmake -S . -B build-no-lua -DBUILD_TESTING=ON -DCMAKE_DISABLE_FIND_PACKAGE_Lua=TRUE
+for build in build-lua build-no-lua; do
+    cmake --build "$build" && ctest --test-dir "$build" --output-on-failure || exit 1
+done
+```
+
+Without embedded Lua, the built-in `lua` command reports that Lua is unavailable.
+Loading a `.lua` plugin must fail without registering a command or retaining
+the plugin. CTest selects the stub and rejection tests in this configuration.
+Two Python plugin lifecycle cases require embedded Lua and run only in the
+enabled build. Both builds exercise native plugins, mixed pipes and Linux
+child collection at exit.
+
+A direct script path such as `./example.lua` still invokes the external
+`lua` interpreter on `PATH`. ShellSession tests recovery with an empty
+search path in both builds. Its direct script success case requires the
+interpreter. All of these execution paths assume trusted input.

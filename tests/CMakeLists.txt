@@ -110,3 +110,8 @@ endif()
 add_test(NAME ShellSession COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_shell_session.py $<TARGET_FILE:neurodeck_shell>)
 set_tests_properties(ShellSession PROPERTIES TIMEOUT 40)
+if(LUA_FOUND)
+    set_tests_properties(ShellSession PROPERTIES ENVIRONMENT "NEURODECK_TEST_EMBEDDED_LUA=1")
+else()
+    set_tests_properties(ShellSession PROPERTIES ENVIRONMENT "NEURODECK_TEST_EMBEDDED_LUA=0")
+endif()

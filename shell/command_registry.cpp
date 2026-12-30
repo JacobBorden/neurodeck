@@ -153,6 +153,10 @@ bool CommandRegistry::load_plugin(const std::string& path) {
     }
 
     if (extension == ".lua") {
+#ifndef LUA_FOUND_IN_CMAKE
+        std::cerr << "Failed to load Lua plugin " << path << ": Lua is not available." << std::endl;
+        return false;
+#else
         try {
             auto lua_manager = std::make_unique<Neurodeck::LuaManager>();
             if (!lua_manager->state()) {
@@ -175,6 +179,7 @@ bool CommandRegistry::load_plugin(const std::string& path) {
             std::cerr << "Failed to load Lua plugin " << path << ": " << e.what() << std::endl;
             return false;
         }
+#endif
     } else if (extension == ".so" || extension == ".dll" || extension == ".dylib") {
         dlerror(); // Clear old errors
 

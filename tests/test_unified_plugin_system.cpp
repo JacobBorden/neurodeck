@@ -79,6 +79,7 @@ protected:
     }
 };
 
+#ifdef LUA_FOUND_IN_CMAKE
 TEST_F(UnifiedPluginSystemTest, LoadAndUnloadLuaHelloPlugin) {
     ASSERT_TRUE(path_exists(lua_hello_plugin_path)) << "Lua hello plugin script not found at '" << lua_hello_plugin_path << "'. CWD: " << std::filesystem::current_path();
 
@@ -96,6 +97,14 @@ TEST_F(UnifiedPluginSystemTest, LoadAndUnloadLuaHelloPlugin) {
     EXPECT_TRUE(registry.unload_plugin(lua_hello_plugin_path));
     EXPECT_EQ(registry.get_command("hello_lua"), nullptr);
 }
+#else
+TEST_F(UnifiedPluginSystemTest, RejectsLuaPluginWithoutRegisteringIt) {
+    ASSERT_TRUE(path_exists(lua_hello_plugin_path));
+    EXPECT_FALSE(registry.load_plugin(lua_hello_plugin_path));
+    EXPECT_EQ(registry.get_command("hello_lua"), nullptr);
+    EXPECT_FALSE(registry.unload_plugin(lua_hello_plugin_path));
+}
+#endif
 
 TEST_F(UnifiedPluginSystemTest, LoadAndUnloadCppHelloPlugin) {
     if (!path_exists(cpp_hello_plugin_path)) {
@@ -117,6 +126,7 @@ TEST_F(UnifiedPluginSystemTest, LoadAndUnloadCppHelloPlugin) {
     EXPECT_EQ(registry.get_command("hello"), nullptr);
 }
 
+#ifdef LUA_FOUND_IN_CMAKE
 TEST_F(UnifiedPluginSystemTest, LuaEchoPluginExecution) {
     ASSERT_TRUE(path_exists(lua_echo_plugin_path)) << "Lua echo plugin script not found at '" << lua_echo_plugin_path << "'. CWD: " << std::filesystem::current_path();
 
@@ -134,6 +144,7 @@ TEST_F(UnifiedPluginSystemTest, LuaEchoPluginExecution) {
     EXPECT_TRUE(registry.unload_plugin(lua_echo_plugin_path));
     EXPECT_EQ(registry.get_command("echo_lua"), nullptr);
 }
+#endif
 
 TEST_F(UnifiedPluginSystemTest, CppEchoPluginExecution) {
      if (!path_exists(cpp_echo_plugin_path)) {
@@ -166,6 +177,7 @@ TEST_F(UnifiedPluginSystemTest, UnloadNonLoadedPlugin) {
     EXPECT_FALSE(registry.unload_plugin("path/to/some/otherplugin.lua"));
 }
 
+#ifdef LUA_FOUND_IN_CMAKE
 TEST_F(UnifiedPluginSystemTest, MultiplePluginsSimultaneously) {
     ASSERT_TRUE(path_exists(lua_hello_plugin_path)) << "Lua hello plugin script not found at " << lua_hello_plugin_path;
     if (!path_exists(cpp_echo_plugin_path)) {
@@ -197,3 +209,4 @@ TEST_F(UnifiedPluginSystemTest, MultiplePluginsSimultaneously) {
     EXPECT_TRUE(registry.unload_plugin(cpp_echo_plugin_path));
     EXPECT_EQ(registry.get_command("echo"), nullptr);
 }
+#endif

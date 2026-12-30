@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 SHELL = pathlib.Path(sys.argv.pop(1)).resolve()
+EMBEDDED_LUA = os.environ.get('NEURODECK_TEST_EMBEDDED_LUA', '1') == '1'
 
 
 class ShellSessionTest(unittest.TestCase):
@@ -105,6 +106,7 @@ class ShellSessionTest(unittest.TestCase):
         self.assertIn('Stdout:\nrecovery-marker\n', result.stdout)
         self.assertNotIn('loaded and initialized.', result.stdout)
 
+    @unittest.skipUnless(EMBEDDED_LUA, 'Built without embedded Lua')
     def test_lua_plugin_lifecycle(self):
         # Embedded Lua does not require a standalone lua interpreter.
         with tempfile.TemporaryDirectory() as directory:
@@ -124,6 +126,7 @@ class ShellSessionTest(unittest.TestCase):
         self.assertEqual(result.stderr,
                          "Plugin (C++ or Lua) from path './hello.lua' already loaded.\n")
 
+    @unittest.skipUnless(EMBEDDED_LUA, 'Built without embedded Lua')
     def test_eof_runs_final_command_and_shuts_down_active_plugin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -148,7 +151,7 @@ class ShellSessionTest(unittest.TestCase):
         self.assertLess(result.stdout.index('Exiting Neurodeck shell. Goodbye!'),
                         result.stdout.index('eof-shutdown-marker'))
 
-    def test_missing_external_lua_preserves_embedded_lua_and_session(self):
+    def test_missing_external_lua_preserves_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / 'empty-path').mkdir()
@@ -158,15 +161,25 @@ class ShellSessionTest(unittest.TestCase):
             environment = os.environ.copy()
             environment['PATH'] = str(root / 'empty-path')
             result = self.session(
-                './direct.lua\nloadplugin ./hello.lua\nhello_lua\n'
+                "./direct.lua\nlua print('embedded-marker')\n"
+                'loadplugin ./hello.lua\nhello_lua\n'
                 'exec /bin/echo after-missing-lua\nexit\n', directory,
                 env=environment)
         self.assertIn('Error executing Lua script: ./direct.lua', result.stderr)
         self.assertNotIn('must-not-run-direct-lua', result.stdout)
-        self.assertIn('Hello from Lua plugin!\n', result.stdout)
         self.assertIn('Stdout:\nafter-missing-lua\n', result.stdout)
-        self.assertIn("Calling shutdown for plugin 'HelloLuaPlugin' during "
-                      "CommandRegistry destruction.", result.stdout)
+        if EMBEDDED_LUA:
+            self.assertIn('embedded-marker\n', result.stdout)
+            self.assertIn('Hello from Lua plugin!\n', result.stdout)
+            self.assertIn("Calling shutdown for plugin 'HelloLuaPlugin' during "
+                          "CommandRegistry destruction.", result.stdout)
+        else:
+            self.assertIn('Lua is not available. Cannot execute string:', result.stderr)
+            self.assertIn('Failed to load Lua plugin ./hello.lua: Lua is not available.',
+                          result.stderr)
+            self.assertNotIn('embedded-marker', result.stdout)
+            self.assertNotIn('loaded and initialized.', result.stdout)
+            self.assertIn('Unknown command: hello_lua.', result.stdout)
 
     @unittest.skipUnless(shutil.which('lua'), 'Lua interpreter absent')
     def test_direct_lua_scripts(self):
