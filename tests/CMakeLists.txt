@@ -76,6 +76,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         LINK_FLAGS "-Wl,--wrap=pipe,--wrap=fork,--wrap=waitpid,--wrap=poll,--wrap=read")
     gtest_discover_tests(neurodeck_exec_launch_tests PROPERTIES TIMEOUT 10)
 
+    add_executable(neurodeck_postfork_diagnostic
+        ../characterization/mixed-pipe-acceptance-v1/postfork_diagnostic.cpp)
+    target_link_libraries(neurodeck_postfork_diagnostic PRIVATE shell)
+    set_target_properties(neurodeck_postfork_diagnostic PROPERTIES LINK_FLAGS "-Wl,--wrap=poll,--wrap=close")
+    add_test(NAME PostforkDiagnostic COMMAND neurodeck_postfork_diagnostic)
+    set_tests_properties(PostforkDiagnostic PROPERTIES TIMEOUT 10 ENVIRONMENT "LC_ALL=C")
+
     find_package(Threads REQUIRED)
     add_executable(neurodeck_reaper_probe ../characterization/mixed-pipe-acceptance-v1/reaper_launch.cpp)
     target_link_libraries(neurodeck_reaper_probe PRIVATE Threads::Threads)

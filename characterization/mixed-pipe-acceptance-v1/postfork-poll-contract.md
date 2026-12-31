@@ -3,9 +3,19 @@
 Proposed acceptance contract for the Linux executor in draft PR #12. The
 baseline is task head `e20ede35efc970351a6be9307ff367aad333e42c` on
 development `fef6996cae551092587ec0434d29f86138665bd6`.
-[The diagnostic probe](README.md#parent-diagnostic-failure-after-fork)
-shows that the existing throw path leaves two open readers and a waitable
-child. Its finite child is cleaned up by the probe itself.
+The original probe reproduced two open readers and a waitable child on
+the throwing path, including at `7a4b547bccb911fb9764864773cee2d2fc68a81b`.
+
+## Parent reader cleanup checkpoint
+
+The [diagnostic regression](README.md#parent-diagnostic-failure-after-fork)
+checks reader lifetime across a terminal poll error. The parent owns the
+poll entries through a stack guard. Normal EOF clears each entry, a normal
+poll failure closes remaining readers before the wait, and unwinding closes
+only still-owned readers. The executor snapshots the poll error before
+writing the message. That local value does not survive an exception.
+A caller that catches the exception can collect a finite child through
+the existing session. Standalone callers still lack this owner.
 
 ## Required behavior
 
@@ -68,9 +78,8 @@ does not link Lua. Integrated Lua-enabled checks, full Lua-disabled build,
 platform and broader lifetime/shutdown qualification remain separate. Shell
 commands and Lua/native plugins are trusted execution.
 
-These cases describe a proposed repair. The existing probe is evidence for
-the baseline behavior, and the cases for the new ownership and error boundary
-await implementation.
+The reader checkpoint covers part of this proposal. The shell error
+boundary and independent reaping worker remain open.
 
 ## Linux candidate for idle reaping and later launches
 

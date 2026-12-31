@@ -1,4 +1,4 @@
-#include "commands/exec_command.hpp"
+#include "exec_session.hpp"
 
 #include <array>
 #include <cerrno>
@@ -17,7 +17,19 @@ namespace {
 
 constexpr std::string_view diagnostic_prefix = "Error polling child output: ";
 std::array<int, 2> readers{-1, -1};
+std::array<int, 2> close_calls{};
 int poll_calls = 0;
+bool drain_first = false;
+
+// A successful stream write may change errno before the error text is formatted.
+class ClobberErrno : public std::stringbuf {
+protected:
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        const auto written = std::stringbuf::xsputn(data, size);
+        errno = ERANGE;
+        return written;
+    }
+};
 
 struct DiagnosticWriteFailure {};
 
@@ -30,6 +42,7 @@ protected:
     std::streamsize xsputn(const char* data, std::streamsize size) override {
         ++writes;
         saw_prefix = std::string_view(data, static_cast<std::size_t>(size)) == diagnostic_prefix;
+        errno = ERANGE;
         throw DiagnosticWriteFailure{};
     }
 };
@@ -62,18 +75,30 @@ pid_t wait_for_child(int options) {
     return result;
 }
 
-bool observe(bool throw_on_write) {
+enum class Scenario { control, standalone_throw, session_throw, session_after_eof };
+
+bool observe(Scenario scenario) {
+    const bool throw_on_write = scenario != Scenario::control;
+    const bool partial = scenario == Scenario::session_after_eof;
+    const bool use_session = partial || scenario == Scenario::session_throw;
+    Neurodeck::ExecSession session;
+    close_calls = {};
+    drain_first = partial;
     readers = {-1, -1};
     poll_calls = 0;
-    std::ostringstream errors;
+    ClobberErrno errors;
     ThrowingDiagnostic failing_sink;
-    auto* sink = throw_on_write ? static_cast<std::streambuf*>(&failing_sink) : errors.rdbuf();
+    auto* sink = throw_on_write ? static_cast<std::streambuf*>(&failing_sink) : &errors;
     bool original_exception = false;
     bool unexpected_exception = false;
     {
         RedirectDiagnostic redirect(sink);
         try {
-            Neurodeck::ExecCommand{}.run({"exec", "/bin/true"});
+            if (use_session) {
+                Neurodeck::SessionExecCommand{session}.run({"exec", "/bin/true"});
+            } else {
+                Neurodeck::ExecCommand{}.run({"exec", "/bin/true"});
+            }
         } catch (const DiagnosticWriteFailure&) {
             original_exception = true;
         } catch (...) {
@@ -81,6 +106,7 @@ bool observe(bool throw_on_write) {
         }
     }
 
+    const bool closed_once = close_calls[0] == 1 && close_calls[1] == 1;
     int open_readers = 0;
     int closed_readers = 0;
     for (const int fd : readers) {
@@ -93,7 +119,27 @@ bool observe(bool throw_on_write) {
         }
     }
 
-    // This standalone process launches only the finite /bin/true child.
+    // This isolated probe launches only /bin/true. Observe its exit without
+    // consuming it, then check the session's exact PID and one-time retirement.
+    bool session_ok = false;
+    if (use_session && session.has_pending_children()) {
+        siginfo_t info{};
+        int result;
+        do {
+            result = waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
+        } while (result == -1 && errno == EINTR);
+        const auto receipts = session.collect();
+        using Outcome = Neurodeck::ExecSession::Outcome;
+        session_ok = result == 0 && info.si_pid > 0 && receipts[0].pid == info.si_pid &&
+                     receipts[0].outcome == Outcome::reaped && WIFEXITED(receipts[0].status) &&
+                     WEXITSTATUS(receipts[0].status) == 0 && receipts[1].outcome == Outcome::none &&
+                     !session.has_pending_children();
+        for (const auto& receipt : session.shutdown()) {
+            if (receipt.outcome != Outcome::none) session_ok = false;
+        }
+    }
+
+    // Test-only cleanup for the standalone API or a missed session reap.
     // WNOHANG distinguishes a running or unreaped child from ECHILD.
     const pid_t observed = wait_for_child(WNOHANG);
     const bool no_child = observed == -1 && errno == ECHILD;
@@ -103,6 +149,8 @@ bool observe(bool throw_on_write) {
     const bool diagnostic_matches =
         errors.str() == std::string(diagnostic_prefix) + std::strerror(EIO) + "\n";
     std::cout << (throw_on_write ? "throwing" : "control")
+              << " session=" << use_session << " partial=" << partial
+              << " closed_once=" << closed_once << " session_reaped=" << session_ok
               << " poll_calls=" << poll_calls << " exact_diagnostic=" << diagnostic_matches
               << " diagnostic_writes=" << failing_sink.writes
               << " diagnostic_prefix=" << failing_sink.saw_prefix
@@ -113,27 +161,44 @@ bool observe(bool throw_on_write) {
               << " probe_reaped_child=" << probe_reaped_child
               << " clean_after_probe=" << clean_after_probe << '\n';
 
-    if (poll_calls != 1 || readers[0] == readers[1] || unexpected_exception || !clean_after_probe) return false;
+    if (poll_calls != (partial ? 2 : 1) || readers[0] == readers[1] || unexpected_exception ||
+        !closed_once || closed_readers != 2 || !clean_after_probe) return false;
     if (throw_on_write) {
         return failing_sink.writes == 1 && failing_sink.saw_prefix && original_exception &&
-               open_readers == 2 && child_left && probe_reaped_child;
+               (use_session ? session_ok && no_child : child_left && probe_reaped_child);
     }
-    return diagnostic_matches && !original_exception && closed_readers == 2 && no_child;
+    return diagnostic_matches && !original_exception && no_child;
 }
 
 } // namespace
 
+extern "C" int __real_close(int fd);
+
+extern "C" int __wrap_close(int fd) {
+    for (std::size_t i = 0; i < readers.size(); ++i) {
+        if (fd >= 0 && fd == readers[i]) ++close_calls[i];
+    }
+    return __real_close(fd);
+}
+
 extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
     ++poll_calls;
-    if (count == readers.size() && timeout == -1) {
+    if (poll_calls == 1 && count == readers.size() && timeout == -1) {
         readers = {fds[0].fd, fds[1].fd};
+        if (drain_first) {
+            // The real read sees EOF when /bin/true closes stdout.
+            fds[0].revents = POLLHUP;
+            return 1;
+        }
     }
     errno = EIO;
     return -1;
 }
 
 int main() {
-    const bool control_matches = observe(false);
-    const bool throwing_matches = observe(true);
-    return control_matches && throwing_matches ? 0 : 1;
+    const bool control_matches = observe(Scenario::control);
+    const bool throwing_matches = observe(Scenario::standalone_throw);
+    const bool session_matches = observe(Scenario::session_throw);
+    const bool partial_matches = observe(Scenario::session_after_eof);
+    return control_matches && throwing_matches && session_matches && partial_matches ? 0 : 1;
 }

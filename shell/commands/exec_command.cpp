@@ -37,6 +37,29 @@ private:
     int (&err_)[2];
     bool owns_ = true;
 };
+
+// In the parent, the poll entries are the single record of which readers
+// remain open. A capture allocation or a diagnostic write can throw.
+class CaptureReaders {
+public:
+    CaptureReaders(int out, int err) noexcept : streams{{out, POLLIN, 0}, {err, POLLIN, 0}} {}
+    CaptureReaders(const CaptureReaders&) = delete;
+    CaptureReaders& operator=(const CaptureReaders&) = delete;
+    ~CaptureReaders() noexcept { close_all(); }
+
+    void close_reader(int index) noexcept {
+        auto& fd = streams[index].fd;
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+
+    void close_all() noexcept {
+        close_reader(0);
+        close_reader(1);
+    }
+
+    pollfd streams[2];
+};
 } // namespace
 
 namespace Neurodeck {
@@ -125,21 +148,22 @@ static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
         close(stdout_pipe[1]);
         close(stderr_pipe[1]);
 
+        CaptureReaders readers(stdout_pipe[0], stderr_pipe[0]);
         std::string captured_stdout;
         std::string captured_stderr;
         char buffer[BUFFER_SIZE];
         // A sole reader services either pipe as it becomes ready. POLLHUP still
         // requires draining buffered bytes before read() returns EOF.
-        pollfd streams[2] = {{stdout_pipe[0], POLLIN, 0},
-                             {stderr_pipe[0], POLLIN, 0}};
+        auto& streams = readers.streams;
         std::string* captures[2] = {&captured_stdout, &captured_stderr};
         const char* labels[2] = {"stdout", "stderr"};
         int open_streams = 2;
         while (open_streams > 0) {
             int ready = poll(streams, 2, -1);
             if (ready < 0) {
-                if (errno == EINTR) continue;
-                std::cerr << "Error polling child output: " << strerror(errno) << std::endl;
+                const int poll_error = errno;
+                if (poll_error == EINTR) continue;
+                std::cerr << "Error polling child output: " << strerror(poll_error) << std::endl;
                 break;
             }
             for (int i = 0; i < 2; ++i) {
@@ -154,14 +178,12 @@ static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
                     std::cerr << "Error reading from child " << labels[i] << ": "
                               << strerror(errno) << std::endl;
                 }
-                close(streams[i].fd);
-                streams[i].fd = -1;
+                readers.close_reader(i);
                 --open_streams;
             }
         }
-        for (const auto& stream : streams) {
-            if (stream.fd >= 0) close(stream.fd);
-        }
+        // On a terminal poll error, close before waiting for a possible writer.
+        readers.close_all();
 
         // Wait for child process to complete
         int status = 0;

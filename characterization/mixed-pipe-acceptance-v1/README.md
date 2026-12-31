@@ -90,32 +90,38 @@ remains unqualified.
 
 ## Parent diagnostic failure after fork
 
-This Linux characterization exercises the production executor with a finite
-`/bin/true` child. A linker wrapper returns `EIO` on the parent's first
-two-descriptor poll. Run it in a standalone process from the task worktree.
+The Linux CTest case `PostforkDiagnostic` runs the production executor with
+a finite `/bin/true` child. Only the test executable wraps `poll` and `close`.
+Run it with `ctest --test-dir build -R '^PostforkDiagnostic$' -V` or build
+the isolated probe from the task worktree.
 
 ```sh
 mkdir -p work/postfork-diagnostic
 g++ -std=c++20 -O2 -DNDEBUG -pedantic-errors -Wall -Wextra -Werror -Ishell \
   characterization/mixed-pipe-acceptance-v1/postfork_diagnostic.cpp \
-  shell/commands/exec_command.cpp shell/command.cpp -Wl,--wrap=poll \
+  shell/commands/exec_command.cpp shell/command.cpp -Wl,--wrap=poll,--wrap=close \
   -o work/postfork-diagnostic/probe
 LC_ALL=C timeout --kill-after=2s 10s work/postfork-diagnostic/probe
 ```
 
-The control requires the complete poll-error diagnostic, both parent read
-descriptors closed, and `waitpid(-1, ..., WNOHANG)` reporting `ECHILD`. The
-second case enables `std::cerr` exceptions and throws from a C++ stream buffer
-as the diagnostic prefix is written. It requires the original exception to
-reach the caller and reproduces the current defect: both read descriptors are
-still open and the child is still waitable. The probe closes the descriptors
-and reaps the finite child after observation. Its exit zero confirms that
-both observed behaviors match the characterization.
+The control injects a poll failure with `EIO`. The diagnostic stream changes
+`errno` to `ERANGE` during output. The message must still match the original
+error exactly and the executor must reap the child. Three throwing cases
+require one write of the prefix, the original exception and exactly one
+close of each reader. The probe checks both descriptor numbers for `EBADF`
+before collecting any child left by the executor.
 
-The [proposed parent poll-error contract](postfork-poll-contract.md)
-defines descriptor closure, error preservation and bounded child handoff for
-this failure path. The probe does not cover capture allocation failures,
-child-side setup, arbitrary child lifetimes or full Lua-disabled builds.
+- The standalone command still has no session owner. The probe reaps its
+  child after the throw.
+- The session command retains the PID. The probe observes the exit with
+  `waitid` and `WNOWAIT`, then requires one matching status-zero receipt
+  from `collect()` and none from shutdown. The last case reads stdout EOF
+  before the poll failure to check that cleanup skips the closed reader.
+
+The [parent poll-error contract](postfork-poll-contract.md) also calls for
+a shell error boundary that can recover the saved operation and error after
+a throw. This test catches the exception itself. It does not establish
+interactive recovery, live-child handoff or cancellation.
 
 ## Checking the shell with and without embedded Lua
 
