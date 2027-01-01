@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <optional>
 #include <poll.h>
 #include <sstream>
 #include <string>
@@ -31,20 +32,27 @@ protected:
     }
 };
 
-struct DiagnosticWriteFailure {};
+struct DiagnosticWriteFailure { const std::streambuf* source; };
 
 class ThrowingDiagnostic : public std::streambuf {
 public:
+    explicit ThrowingDiagnostic(bool accept_prefix) : accept_prefix_(accept_prefix) {}
     int writes = 0;
     bool saw_prefix = false;
 
 protected:
     std::streamsize xsputn(const char* data, std::streamsize size) override {
         ++writes;
-        saw_prefix = std::string_view(data, static_cast<std::size_t>(size)) == diagnostic_prefix;
+        if (writes == 1) {
+            saw_prefix = std::string_view(data, static_cast<std::size_t>(size)) == diagnostic_prefix;
+            if (accept_prefix_) return size;
+        }
         errno = ERANGE;
-        throw DiagnosticWriteFailure{};
+        throw DiagnosticWriteFailure{this};
     }
+
+private:
+    bool accept_prefix_;
 };
 
 class RedirectDiagnostic {
@@ -75,20 +83,24 @@ pid_t wait_for_child(int options) {
     return result;
 }
 
-enum class Scenario { control, standalone_throw, session_throw, session_after_eof };
+enum class Scenario { control, session_control, standalone_throw, session_throw, session_after_eof,
+                      session_discard };
 
 bool observe(Scenario scenario) {
-    const bool throw_on_write = scenario != Scenario::control;
+    const bool throw_on_write = scenario != Scenario::control && scenario != Scenario::session_control;
     const bool partial = scenario == Scenario::session_after_eof;
-    const bool use_session = partial || scenario == Scenario::session_throw;
+    const bool use_session = scenario != Scenario::control && scenario != Scenario::standalone_throw;
+    const bool discard = scenario == Scenario::session_discard;
     Neurodeck::ExecSession session;
     close_calls = {};
     drain_first = partial;
     readers = {-1, -1};
     poll_calls = 0;
     ClobberErrno errors;
-    ThrowingDiagnostic failing_sink;
+    ThrowingDiagnostic failing_sink(partial);
+    std::optional<Neurodeck::ExecSession::PollFailure> failure;
     auto* sink = throw_on_write ? static_cast<std::streambuf*>(&failing_sink) : &errors;
+    bool isolated = true;
     bool original_exception = false;
     bool unexpected_exception = false;
     {
@@ -99,13 +111,22 @@ bool observe(Scenario scenario) {
             } else {
                 Neurodeck::ExecCommand{}.run({"exec", "/bin/true"});
             }
-        } catch (const DiagnosticWriteFailure&) {
-            original_exception = true;
+        } catch (const DiagnosticWriteFailure& thrown) {
+            original_exception = thrown.source == &failing_sink;
+            isolated = !Neurodeck::ExecSession{}.take_poll_failure();
+            if (!discard) failure = session.take_poll_failure();
         } catch (...) {
             unexpected_exception = true;
         }
     }
 
+    if (discard) {
+        // An unconsumed record must expire even on a pre-launch return.
+        ClobberErrno usage;
+        RedirectDiagnostic redirect(&usage);
+        Neurodeck::SessionExecCommand{session}.run({"exec"});
+    }
+    const bool empty_record = !session.take_poll_failure();
     const bool closed_once = close_calls[0] == 1 && close_calls[1] == 1;
     int open_readers = 0;
     int closed_readers = 0;
@@ -134,6 +155,10 @@ bool observe(Scenario scenario) {
                      receipts[0].outcome == Outcome::reaped && WIFEXITED(receipts[0].status) &&
                      WEXITSTATUS(receipts[0].status) == 0 && receipts[1].outcome == Outcome::none &&
                      !session.has_pending_children();
+        if (!discard) {
+            session_ok = session_ok && failure && failure->pid == info.si_pid &&
+                         failure->error == (partial ? ENOMEM : EIO);
+        }
         for (const auto& receipt : session.shutdown()) {
             if (receipt.outcome != Outcome::none) session_ok = false;
         }
@@ -151,6 +176,8 @@ bool observe(Scenario scenario) {
     std::cout << (throw_on_write ? "throwing" : "control")
               << " session=" << use_session << " partial=" << partial
               << " closed_once=" << closed_once << " session_reaped=" << session_ok
+              << " saved_errno=" << (failure ? failure->error : 0)
+              << " isolated=" << isolated << " record_empty=" << empty_record << " discard=" << discard
               << " poll_calls=" << poll_calls << " exact_diagnostic=" << diagnostic_matches
               << " diagnostic_writes=" << failing_sink.writes
               << " diagnostic_prefix=" << failing_sink.saw_prefix
@@ -162,12 +189,12 @@ bool observe(Scenario scenario) {
               << " clean_after_probe=" << clean_after_probe << '\n';
 
     if (poll_calls != (partial ? 2 : 1) || readers[0] == readers[1] || unexpected_exception ||
-        !closed_once || closed_readers != 2 || !clean_after_probe) return false;
+        !isolated || !empty_record || !closed_once || closed_readers != 2 || !clean_after_probe) return false;
     if (throw_on_write) {
-        return failing_sink.writes == 1 && failing_sink.saw_prefix && original_exception &&
+        return failing_sink.writes == (partial ? 2 : 1) && failing_sink.saw_prefix && original_exception &&
                (use_session ? session_ok && no_child : child_left && probe_reaped_child);
     }
-    return diagnostic_matches && !original_exception && no_child;
+    return diagnostic_matches && !original_exception && no_child && !session.has_pending_children();
 }
 
 } // namespace
@@ -191,14 +218,17 @@ extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
             return 1;
         }
     }
-    errno = EIO;
+    errno = drain_first ? ENOMEM : EIO;
     return -1;
 }
 
 int main() {
     const bool control_matches = observe(Scenario::control);
+    const bool session_control = observe(Scenario::session_control);
     const bool throwing_matches = observe(Scenario::standalone_throw);
     const bool session_matches = observe(Scenario::session_throw);
     const bool partial_matches = observe(Scenario::session_after_eof);
-    return control_matches && throwing_matches && session_matches && partial_matches ? 0 : 1;
+    const bool discard_matches = observe(Scenario::session_discard);
+    return control_matches && session_control && throwing_matches && session_matches &&
+           partial_matches && discard_matches ? 0 : 1;
 }

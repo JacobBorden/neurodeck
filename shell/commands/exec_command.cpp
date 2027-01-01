@@ -74,7 +74,8 @@ std::string ExecCommand::description() const {
     return "Executes a system command and captures its output. Usage: exec <command> [args...]";
 }
 
-static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
+static void run_exec(const std::vector<std::string>& args, pid_t& owned,
+                     std::optional<ExecSession::PollFailure>& failure) {
     if (args.empty()) {
         std::cerr << "Usage: exec <command> [args...]" << std::endl;
         return;
@@ -163,7 +164,13 @@ static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
             if (ready < 0) {
                 const int poll_error = errno;
                 if (poll_error == EINTR) continue;
-                std::cerr << "Error polling child output: " << strerror(poll_error) << std::endl;
+                try {
+                    std::cerr << "Error polling child output: " << strerror(poll_error) << std::endl;
+                } catch (...) {
+                    // The sink may have changed errno or accepted a partial message.
+                    failure = ExecSession::PollFailure{pid, poll_error};
+                    throw;
+                }
                 break;
             }
             for (int i = 0; i < 2; ++i) {
@@ -224,10 +231,12 @@ static void run_exec(const std::vector<std::string>& args, pid_t& owned) {
 void ExecCommand::run(const std::vector<std::string>& args) {
     // Preserve the standalone command API for callers without a shell session.
     pid_t local = 0;
-    run_exec(args, local);
+    std::optional<ExecSession::PollFailure> ignored;
+    run_exec(args, local, ignored);
 }
 
 void SessionExecCommand::run(const std::vector<std::string>& args) {
+    session_.poll_failure_.reset();
     if (session_.closed_) {
         std::cerr << "exec: session closed" << std::endl;
         return;
@@ -240,7 +249,7 @@ void SessionExecCommand::run(const std::vector<std::string>& args) {
         std::cerr << "exec: child tracking capacity exhausted; retry later" << std::endl;
         return;
     }
-    run_exec(args, *slot);
+    run_exec(args, *slot, session_.poll_failure_);
 }
 
 ExecSession::Receipts ExecSession::collect() noexcept {

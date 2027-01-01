@@ -104,24 +104,30 @@ g++ -std=c++20 -O2 -DNDEBUG -pedantic-errors -Wall -Wextra -Werror -Ishell \
 LC_ALL=C timeout --kill-after=2s 10s work/postfork-diagnostic/probe
 ```
 
-The control injects a poll failure with `EIO`. The diagnostic stream changes
-`errno` to `ERANGE` during output. The message must still match the original
-error exactly and the executor must reap the child. Three throwing cases
-require one write of the prefix, the original exception and exactly one
-close of each reader. The probe checks both descriptor numbers for `EBADF`
-before collecting any child left by the executor.
+Both healthy controls inject `EIO`. The diagnostic stream changes `errno`
+to `ERANGE` during output. Standalone and session commands must print the
+original error exactly, reap the child and leave no poll failure record.
+
+Four throwing cases check the original exception and sink identity, no
+retry, and one close per reader. The probe checks both descriptors for
+`EBADF` before collecting any child left by the executor.
 
 - The standalone command still has no session owner. The probe reaps its
   child after the throw.
-- The session command retains the PID. The probe observes the exit with
-  `waitid` and `WNOWAIT`, then requires one matching status-zero receipt
-  from `collect()` and none from shutdown. The last case reads stdout EOF
-  before the poll failure to check that cleanup skips the closed reader.
+- A session caller takes the poll failure once in its catch block. Check
+  `EIO` on the first write and `ENOMEM` after stdout EOF when the sink
+  accepts the prefix and throws on the error text. In each case the sink
+  sets `ERANGE` before throwing. A different session must see no record.
+- Leave one failure unread and invoke the same session with missing
+  arguments. Even this early return must clear the previous record.
 
-The [parent poll-error contract](postfork-poll-contract.md) also calls for
-a shell error boundary that can recover the saved operation and error after
-a throw. This test catches the exception itself. It does not establish
-interactive recovery, live-child handoff or cancellation.
+For every session throw, observe exit with `waitid` and `WNOWAIT`, then
+require one matching status-zero receipt from `collect()` and none from
+shutdown. Compare each recovered failure PID with the observed child.
+
+The [parent poll-error contract](postfork-poll-contract.md) describes the
+remaining work. The probe provides the catch block. Interactive recovery,
+live-child handoff and cancellation remain open.
 
 ## Checking the shell with and without embedded Lua
 

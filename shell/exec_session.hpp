@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <sys/types.h>
+#include <utility>
 
 namespace Neurodeck {
 
@@ -24,6 +26,10 @@ public:
         Outcome outcome = Outcome::none;
         int status = 0;
     };
+    struct PollFailure {
+        pid_t pid;
+        int error;
+    };
     static constexpr std::size_t capacity = 2;
     using Receipts = std::array<Receipt, capacity>;
 
@@ -32,6 +38,12 @@ public:
         return !closed_ && std::any_of(children_.begin(), children_.end(),
                                        [](pid_t pid) { return pid > 0; });
     }
+    // Only a throw while reporting a terminal poll error sets this record.
+    // Take it once in the caller's catch block, before the next session exec.
+    [[nodiscard]] std::optional<PollFailure> take_poll_failure() noexcept {
+        return std::exchange(poll_failure_, std::nullopt);
+    }
+
     [[nodiscard]] Receipts collect() noexcept;
     [[nodiscard]] Receipts shutdown() noexcept;
 
@@ -39,6 +51,7 @@ private:
     friend class SessionExecCommand;
     Receipts scan() noexcept;
     std::array<pid_t, capacity> children_{};
+    std::optional<PollFailure> poll_failure_;
     bool closed_ = false;
 };
 

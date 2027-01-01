@@ -13,9 +13,16 @@ checks reader lifetime across a terminal poll error. The parent owns the
 poll entries through a stack guard. Normal EOF clears each entry, a normal
 poll failure closes remaining readers before the wait, and unwinding closes
 only still-owned readers. The executor snapshots the poll error before
-writing the message. That local value does not survive an exception.
-A caller that catches the exception can collect a finite child through
-the existing session. Standalone callers still lack this owner.
+writing the message. At `c8a1d41` only the local snapshot existed.
+
+If that write throws, the synchronous session now saves a typed
+`PollFailure` with the child PID and original errno in preallocated
+storage and rethrows the same exception. The caller can take the record
+once with `session.take_poll_failure()` in its catch block. Taking the
+record does no I/O and leaves wait ownership unchanged. The returned
+value survives collection and slot reuse. The next session exec discards
+any unread record on entry, including on refusal. Successful diagnostics
+leave no record. Standalone callers still lack a session owner.
 
 ## Required behavior
 
@@ -78,8 +85,8 @@ does not link Lua. Integrated Lua-enabled checks, full Lua-disabled build,
 platform and broader lifetime/shutdown qualification remain separate. Shell
 commands and Lua/native plugins are trusted execution.
 
-The reader checkpoint covers part of this proposal. The shell error
-boundary and independent reaping worker remain open.
+The probe exercises the caller side of the session API. The production
+loop still needs an exception policy and independent reaping remains open.
 
 ## Linux candidate for idle reaping and later launches
 
