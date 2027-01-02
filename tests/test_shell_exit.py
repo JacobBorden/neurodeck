@@ -89,16 +89,19 @@ def reap_leftovers():
 
 def fixture_env():
     env = os.environ.copy()
-    for key in ('FIXTURE_STEAL_WAIT', 'FIXTURE_SIGNAL', 'FIXTURE_READER_ERROR'):
+    for key in ('FIXTURE_STEAL_WAIT', 'FIXTURE_SIGNAL', 'FIXTURE_READER_ERROR',
+                'FIXTURE_POLL_THROW'):
         env.pop(key, None)
     return env
 
 
 class ShellExitTest(unittest.TestCase):
-    def check_exit(self, root, ending, variant, outcome, *, reader_error=None):
+    def check_exit(self, root, ending, variant, outcome, *, reader_error=None, poll_error=None):
         env = fixture_env()
         if reader_error:
             env['FIXTURE_READER_ERROR'] = reader_error
+        if poll_error:
+            env['FIXTURE_POLL_THROW'] = errno.errorcode[poll_error]
         if variant:
             env[variant] = '1'
         link_fixture(root)
@@ -124,7 +127,7 @@ class ShellExitTest(unittest.TestCase):
                         pending, parent = map(int, (root / 'pending').read_text().split())
                         live, waited, status = collect_adopted(pending, gate)
 
-        self.assertEqual(shell.returncode, 0, stderr)
+        self.assertEqual(shell.returncode, 1 if poll_error else 0, stderr)
         self.assertTrue((root / 'pending').exists(), stderr)
         completed, first_parent = map(int, (root / 'completed').read_text().split())
         deferred, last_parent = map(int, (root / 'deferred').read_text().split())
@@ -159,12 +162,22 @@ class ShellExitTest(unittest.TestCase):
         both = f'{failure}{fault}{scan}fixture scan {deferred}\n'
         pending_exit = f'exec: child {pending} pending at exit\n'
         result = f'exec: child {deferred} {outcome}\n'
+        self.assertFalse((root / 'must-not-run').exists())
+        if poll_error:
+            prefix = 'fixture accepted prefix\n' if poll_error == errno.ENOMEM else ''
+            self.assertEqual(after, f'{prefix}fixture sink threw\n{scan}fixture scan {deferred}\n')
+            diagnostic = f'exec: child {deferred} poll failed (errno {poll_error}), diagnostic failed\n'
+            self.assertIn(diagnostic + pending_exit + result, stdout)
+            self.assertEqual(stdout.count('exec: child '), 3)
+            self.assertEqual(stdout.count('neurodeck> '), 3)
+            self.assertNotIn('Exiting Neurodeck shell', stdout)
+            return
+
         if not reader_error and after.startswith(both + result):
             self.assertGreaterEqual(after.count(scan), 2)
             self.assertEqual(after, both + result + scan * (after.count(scan) - 1) + pending_exit)
         else:
             self.assertEqual(after, both + pending_exit + result)
-        self.assertFalse((root / 'must-not-run').exists())
         self.assertEqual(stdout.count('Exiting Neurodeck shell...'), int(bool(ending)))
         self.assertEqual(stdout.count('Exiting Neurodeck shell. Goodbye!'), 1)
         self.assertNotIn(str(pending), stdout)
@@ -345,6 +358,13 @@ class ShellExitTest(unittest.TestCase):
             for blank in (b'\n', b' \t\n'):
                 with self.subTest(error=error, blank=blank), tempfile.TemporaryDirectory() as directory:
                     self.check_blank_fallback(Path(directory), error, blank)
+
+    def test_poll_diagnostic_failure(self):
+        ending = 'exec ./python -I child.py --child must-not-run 0\nexit\n'
+        for error in (errno.EIO, errno.ENOMEM):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                self.check_exit(Path(directory), ending, None, 'exited with status 23',
+                                poll_error=error)
 
     def test_live_child_at_exit(self):
         for ending in EXIT_AND_EOF:

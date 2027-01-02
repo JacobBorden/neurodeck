@@ -35,7 +35,8 @@ bool is_executable(const std::string& path) {
 }
 
 // Keep the shutdown summary independent of the command's C++ stream state.
-static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
+static void report_children(const Neurodeck::ExecSession::Receipts& receipts,
+                            std::FILE* output = stderr) {
     using Outcome = Neurodeck::ExecSession::Outcome;
     for (const auto& receipt : receipts) {
         const auto pid = static_cast<long>(receipt.pid);
@@ -43,17 +44,17 @@ static void report_children(const Neurodeck::ExecSession::Receipts& receipts) {
         case Outcome::none:
             break;
         case Outcome::pending:
-            std::fprintf(stderr, "exec: child %ld pending at exit\n", pid);
+            std::fprintf(output, "exec: child %ld pending at exit\n", pid);
             break;
         case Outcome::lost:
-            std::fprintf(stderr, "exec: child %ld no longer waitable\n", pid);
+            std::fprintf(output, "exec: child %ld no longer waitable\n", pid);
             break;
         case Outcome::reaped:
             if (WIFEXITED(receipt.status)) {
-                std::fprintf(stderr, "exec: child %ld exited with status %d\n",
+                std::fprintf(output, "exec: child %ld exited with status %d\n",
                              pid, WEXITSTATUS(receipt.status));
             } else if (WIFSIGNALED(receipt.status)) {
-                std::fprintf(stderr, "exec: child %ld killed by signal %d\n",
+                std::fprintf(output, "exec: child %ld killed by signal %d\n",
                              pid, WTERMSIG(receipt.status));
             }
             break;
@@ -184,8 +185,20 @@ int main(){
                 running = false;
                 // The ExitCommand's run() method might also perform cleanup or print messages.
             }
-            // Execute the command.
-            command->run(tokens); 
+            try {
+                command->run(tokens);
+            } catch (...) {
+                const auto failure = session.take_poll_failure();
+                if (!failure) throw;
+
+                // Settle ownership before any more I/O. The diagnostic may
+                // have partially reached stderr, so leave that stream alone.
+                const auto receipts = session.shutdown();
+                std::fprintf(stdout, "\nexec: child %ld poll failed (errno %d), diagnostic failed\n",
+                             static_cast<long>(failure->pid), failure->error);
+                report_children(receipts, stdout);
+                return EXIT_FAILURE;
+            }
         } else {
             // If the command is not found, inform the user and suggest 'help'.
             std::cout << "Unknown command: " << tokens[0] << ". Type 'help' for a list of commands.\n";

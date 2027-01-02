@@ -107,7 +107,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_executable(neurodeck_shell_exit_probe ../shell/main.cpp shell_exit_wait.cpp)
     target_compile_definitions(neurodeck_shell_exit_probe PRIVATE NEURODECK_SHELL_EXIT_PROBE)
     target_link_libraries(neurodeck_shell_exit_probe PRIVATE shell dl Threads::Threads)
-    set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid")
+    set_target_properties(neurodeck_shell_exit_probe PROPERTIES LINK_FLAGS "-Wl,--wrap=waitpid,--wrap=poll")
     add_test(NAME ShellExitReparenting COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_shell_exit.py $<TARGET_FILE:neurodeck_shell_exit_probe>)
     set_tests_properties(ShellExitReparenting PROPERTIES TIMEOUT 45 ENVIRONMENT "LC_ALL=C")

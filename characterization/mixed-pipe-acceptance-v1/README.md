@@ -125,8 +125,10 @@ For every session throw, observe exit with `waitid` and `WNOWAIT`, then
 require one matching status-zero receipt from `collect()` and none from
 shutdown. Compare each recovered failure PID with the observed child.
 
-The [parent poll-error contract](postfork-poll-contract.md) describes the
-remaining work. The probe provides the catch block. Interactive recovery,
+The probe supplies its own catch block. For the interactive shell, run
+`ctest --test-dir build -R '^ShellExitReparenting$' --output-on-failure`.
+The [shell exit cases](postfork-poll-contract.md#shell-exit-on-a-throwing-poll-diagnostic)
+check failed dispatch with an exited child and a live child. Independent
 live-child handoff and cancellation remain open.
 
 ## Checking the shell with and without embedded Lua

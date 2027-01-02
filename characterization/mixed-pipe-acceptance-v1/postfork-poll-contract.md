@@ -57,9 +57,9 @@ leave no record. Standalone callers still lack a session owner.
   the readers may still cause the child to observe a broken pipe.
 
 The original void command API and shell dispatch provided no such error recovery
-or child owner. The session checkpoint below covers ordinary shutdown only. Implementation needs an explicit in-process error boundary and
-reaping owner with a reviewed lifetime. Establish how the owner survives the
-command and how shutdown accounts for pending children before integration.
+or child owner. The session now covers ordinary shutdown and the specific
+poll diagnostic exception below. Independent reaping and the lifetime of
+the owner still require qualification before integration.
 A permanently live child cannot be synchronously reaped within a deadline
 under this policy. The bounded obligation is to transfer ownership; the
 eventual reap applies after the child exits while the owner remains active.
@@ -85,8 +85,29 @@ does not link Lua. Integrated Lua-enabled checks, full Lua-disabled build,
 platform and broader lifetime/shutdown qualification remain separate. Shell
 commands and Lua/native plugins are trusted execution.
 
-The probe exercises the caller side of the session API. The production
-loop still needs an exception policy and independent reaping remains open.
+### Shell exit on a throwing poll diagnostic
+
+When command dispatch throws with a saved session poll failure, the
+interactive shell stops accepting work. It takes the record once and
+performs the usual nonblocking shutdown scan before any further output.
+It reports the failed poll with the PID and numeric errno, then the child
+receipts, on stdout. This avoids retrying the failed diagnostic on stderr,
+even if it accepted a prefix. The shell returns EXIT_FAILURE without a
+new prompt or normal goodbye. Other exceptions propagate. Successful
+diagnostics and ordinary shutdown retain their existing streams and status.
+
+Run the Linux ShellExitReparenting test described below. Its test-only
+poll wrapper observes the third child exit without collecting it while
+the second stays gated. Inject EIO on a first-write failure and ENOMEM
+when the sink accepts the prefix. In both cases the sink sets ERANGE and
+throws. Require one scan per owned PID after the throw, one pending
+receipt, one status 23 receipt, the original poll error and no queued
+command. The supervisor verifies adoption and reaps the gated child.
+
+This is a fail-stop policy for this exception only. The fallback assumes
+working stdout. Delivery when both streams fail or share a broken
+destination, arbitrary plugin teardown failures, cancellation and an
+independent reaping service remain outside this test.
 
 ## Linux candidate for idle reaping and later launches
 
@@ -528,12 +549,11 @@ gated. Each interaction has a five-second deadline.
   the pending PID once and exit. The supervisor verifies adoption of the
   live child, opens the gate and collects its status 19.
 
-The fixture leaves the proposed worker and launch path unchanged. The
-command tests catch sink exceptions outside the production loop. Recovery
-from capture and output exceptions in the shell itself, reliable delivery
-when stderr fails, startup acknowledgement, terminal job control, cancellation,
-a full Lua-disabled build and other platforms remain open. Shell commands
-and plugins remain trusted execution.
+The fixture leaves the proposed worker and launch path unchanged. Apart
+from the poll diagnostic path above, shell capture and output exceptions
+remain open, as do reliable delivery when output fails, startup
+acknowledgement, terminal job control, cancellation and other platforms.
+Shell commands and plugins remain trusted execution.
 
 ### Linux child exit while reading a pipe
 
