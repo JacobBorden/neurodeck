@@ -14,7 +14,7 @@
 #include "commands/open.hpp"
 #include "commands/load_plugin_command.hpp"
 #include "commands/unload_plugin_command.hpp"
-#include "commands/exec_command.hpp"
+#include "exec_session.hpp"
 #include "commands/lua_command.hpp"
 
 namespace Neurodeck {
@@ -153,6 +153,10 @@ bool CommandRegistry::load_plugin(const std::string& path) {
     }
 
     if (extension == ".lua") {
+#ifndef LUA_FOUND_IN_CMAKE
+        std::cerr << "Failed to load Lua plugin " << path << ": Lua is not available." << std::endl;
+        return false;
+#else
         try {
             auto lua_manager = std::make_unique<Neurodeck::LuaManager>();
             if (!lua_manager->state()) {
@@ -175,6 +179,7 @@ bool CommandRegistry::load_plugin(const std::string& path) {
             std::cerr << "Failed to load Lua plugin " << path << ": " << e.what() << std::endl;
             return false;
         }
+#endif
     } else if (extension == ".so" || extension == ".dll" || extension == ".dylib") {
         dlerror(); // Clear old errors
 
@@ -276,16 +281,24 @@ bool CommandRegistry::unload_plugin(const std::string& path) {
 }
 
 // Implementation of the function to populate the registry with default commands.
-void populate_default_commands(CommandRegistry& registry) {
+static void register_defaults(CommandRegistry& registry, std::unique_ptr<ExecCommand> exec) {
     registry.register_command(std::make_unique<HelpCommand>(registry));
     registry.register_command(std::make_unique<ExitCommand>());
     registry.register_command(std::make_unique<OpenCommand>());
     registry.register_command(std::make_unique<LoadPluginCommand>(registry));
     registry.register_command(std::make_unique<UnloadPluginCommand>(registry));
-    registry.register_command(std::make_unique<ExecCommand>());
+    registry.register_command(std::move(exec));
     registry.register_command(std::make_unique<LuaCommand>());
     // If ChatCommand is a default command, register it here:
     // registry.register_command(std::make_unique<ChatCommand>());
+}
+
+void populate_default_commands(CommandRegistry& registry) {
+    register_defaults(registry, std::make_unique<ExecCommand>());
+}
+
+void populate_session_commands(CommandRegistry& registry, ExecSession& session) {
+    register_defaults(registry, std::make_unique<SessionExecCommand>(session));
 }
 
 } // namespace Neurodeck

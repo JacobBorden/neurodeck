@@ -152,6 +152,7 @@ TEST_F(LuaCommandTest, NameAndDescription) {
     EXPECT_FALSE(luaCommand.description().empty());
 }
 
+#ifdef LUA_FOUND_IN_CMAKE
 TEST_F(LuaCommandTest, SimplePrint) {
     runCommand({"lua", "print('Hello from Lua')"});
     std::string captured_stdout = interceptor.getStdout();
@@ -249,6 +250,8 @@ TEST_F(LuaCommandTest, LuaRuntimeError) {
     EXPECT_TRUE(stderr_output.find("test error") != std::string::npos);
 }
 
+#endif
+
 TEST_F(LuaCommandTest, NoArguments) {
     runCommand({"lua"});
     std::string captured_stdout = interceptor.getStdout();
@@ -275,16 +278,13 @@ TEST_F(LuaCommandTest, EmptyCodeString) {
     EXPECT_NE(captured_stderr.find("No Lua code provided."), std::string::npos);
 }
 
+#ifdef LUA_FOUND_IN_CMAKE
 TEST_F(LuaCommandTest, MultipleStringArgumentsConcatenated) {
     runCommand({"lua", "print('Hello,", "World!')"}); // "lua" "print('Hello," "World!')"
     EXPECT_EQ(interceptor.getStdout(), "Hello, World!\n");
     EXPECT_TRUE(interceptor.getStderr().empty());
 }
-
-// This test assumes LUA_FOUND_IN_CMAKE is defined. 
-// If not, LuaManager is a stub and tests will behave differently.
-// The LuaManager stub prints to cerr when executeString is called.
-#ifndef LUA_FOUND_IN_CMAKE
+#else
 TEST_F(LuaCommandTest, LuaNotAvailableStubBehavior) {
     // This test is specific to the stub implementation of LuaManager
     interceptor.clear(); // Clear any previous output

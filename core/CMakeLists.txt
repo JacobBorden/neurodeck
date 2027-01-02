@@ -2,15 +2,14 @@
 add_library(core STATIC
     file_io.cpp
     config_parser.cpp
-    lua_manager.cpp  # Added LuaManager source
-    lua_plugin.cpp
-    lua_command_wrapper.cpp
+    lua_manager.cpp  # Also provides the stub when Lua is unavailable.
 )
 
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Link Lua libraries if found by the top-level CMakeLists.txt
 if(LUA_FOUND)
+    target_sources(core PRIVATE lua_plugin.cpp lua_command_wrapper.cpp)
     target_link_libraries(core PUBLIC ${LUA_LIBRARIES})
 endif()
 
